@@ -1,0 +1,21 @@
+{
+  "name": "@kunkunsh/easytshark-win32-x64",
+  "version": "0.1.0",
+  "description": "EasyTshark native tshark_server binary for Windows x64.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kunkunsh/easytshark.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/**",
+    "checksums.json",
+    "LICENSE"
+  ]
+}

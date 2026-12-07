@@ -1,0 +1,31 @@
+{
+  "name": "@kunkunsh/easytshark",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "EasyTshark packet capture and network analysis workbench CLI.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kunkunsh/easytshark.git"
+  },
+  "bin": {
+    "easytshark": "./bin/easytshark.mjs"
+  },
+  "files": [
+    "bin/**",
+    "resources/**",
+    "dist/web/**",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "optionalDependencies": {
+    "@kunkunsh/easytshark-darwin-arm64": "0.1.0",
+    "@kunkunsh/easytshark-darwin-x64": "0.1.0",
+    "@kunkunsh/easytshark-linux-x64": "0.1.0",
+    "@kunkunsh/easytshark-linux-arm64": "0.1.0",
+    "@kunkunsh/easytshark-win32-x64": "0.1.0",
+    "@kunkunsh/easytshark-win32-arm64": "0.1.0"
+  }
+}
