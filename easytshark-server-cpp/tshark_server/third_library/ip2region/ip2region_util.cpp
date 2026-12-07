@@ -34,6 +34,9 @@ void IP2RegionUtil::uninit() {
 }
 
 std::string IP2RegionUtil::getIpLocation(const std::string& ip) {
+    if (!xdbPtr) {
+        return "";
+    }
 
     //if is IPv6, return empty string
     if (ip.size() > 15) {

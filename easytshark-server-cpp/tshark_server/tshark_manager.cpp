@@ -102,8 +102,12 @@ TSharkManager::TSharkManager(std::string tsharkPath) {
     workStatus = STATUS_IDLE;
 
     TSharkUtil::init(tsharkPath);
-    if (!IP2RegionUtil::init(MiscUtil::getDefaultDataDir() + "ip2region.xdb")) {
-        throw std::runtime_error("ip2region init error");
+    std::string xdbPath = MiscUtil::resolveResourceFile("ip2region.xdb", ProcessUtil::getExecutableDir());
+    if (xdbPath.empty()) {
+        xdbPath = MiscUtil::getDefaultDataDir() + "ip2region.xdb";
+    }
+    if (!IP2RegionUtil::init(xdbPath)) {
+        LOG_F(WARNING, "ip2region init failed (%s), IP geolocation disabled", xdbPath.c_str());
     }
 
 #ifdef _WIN32

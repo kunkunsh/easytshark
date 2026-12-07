@@ -20,6 +20,10 @@ public:
             getWorkStatus(req, res);
             });
 
+        __server.Get("/api/getEnvironmentStatus", [this](const httplib::Request& req, httplib::Response& res) {
+            getEnvironmentStatus(req, res);
+            });
+
         __server.Post("/api/startCapture", [this](const httplib::Request& req, httplib::Response& res) {
             startCapture(req, res);
             });
@@ -53,6 +57,154 @@ public:
         }
         catch (const std::exception& e) {
             // 如果发生异常，返回错误响应
+            sendErrorResponse(res, ERROR_INTERNAL_WRONG);
+        }
+    }
+
+    // 获取环境与采集能力状态（不触发任何系统提权弹窗）
+    void getEnvironmentStatus(const httplib::Request& req, httplib::Response& res) {
+        try {
+            auto runAndCapture = [](const std::string& cmd) -> std::string {
+                std::string output;
+                FILE* pipe = ProcessUtil::PopenEx(cmd);
+                if (!pipe) {
+                    return output;
+                }
+                char buffer[1024];
+                while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+                    output += buffer;
+                }
+                fclose(pipe);
+                return output;
+            };
+
+            auto trimStr = [](std::string s) -> std::string {
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+                    s.pop_back();
+                }
+                size_t start = 0;
+                while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) {
+                    ++start;
+                }
+                return s.substr(start);
+            };
+
+            // 1. 解析 tshark 可执行文件路径
+            std::string configured = __tsharkManager.getTsharkPath();
+            if (configured.size() >= 2 && configured.front() == '"' && configured.back() == '"') {
+                configured = configured.substr(1, configured.size() - 2);
+            }
+
+            std::string resolvedPath;
+            if (!configured.empty() && (configured.find('/') != std::string::npos || configured.find('\\') != std::string::npos)) {
+                if (MiscUtil::fileExists(configured)) {
+                    resolvedPath = configured;
+                }
+            }
+
+            if (resolvedPath.empty()) {
+#ifdef _WIN32
+                std::string whereOut = runAndCapture("where tshark 2>nul");
+                std::istringstream iss(whereOut);
+                std::string firstLine;
+                if (std::getline(iss, firstLine)) {
+                    firstLine = trimStr(firstLine);
+                    if (!firstLine.empty() && MiscUtil::fileExists(firstLine)) {
+                        resolvedPath = firstLine;
+                    }
+                }
+                if (resolvedPath.empty() && MiscUtil::fileExists("C:\\Program Files\\Wireshark\\tshark.exe")) {
+                    resolvedPath = "C:\\Program Files\\Wireshark\\tshark.exe";
+                }
+#else
+                std::string whichOut = trimStr(runAndCapture("which tshark 2>/dev/null"));
+                if (!whichOut.empty() && MiscUtil::fileExists(whichOut)) {
+                    resolvedPath = whichOut;
+                } else {
+                    const char* fallbacks[] = {
+                        "/usr/bin/tshark",
+                        "/usr/local/bin/tshark",
+                        "/opt/homebrew/bin/tshark",
+                        "/Applications/Wireshark.app/Contents/MacOS/tshark"
+                    };
+                    for (const char* cand : fallbacks) {
+                        if (MiscUtil::fileExists(cand)) {
+                            resolvedPath = cand;
+                            break;
+                        }
+                    }
+                }
+#endif
+            }
+
+            bool tsharkInstalled = false;
+            std::string tsharkVersion;
+            if (!resolvedPath.empty()) {
+                std::string verOut = runAndCapture("\"" + resolvedPath + "\" --version");
+                std::istringstream iss(verOut);
+                std::string firstLine;
+                if (std::getline(iss, firstLine)) {
+                    firstLine = trimStr(firstLine);
+                    if (firstLine.find("TShark") != std::string::npos || firstLine.find("Wireshark") != std::string::npos) {
+                        tsharkInstalled = true;
+                        tsharkVersion = firstLine;
+                    }
+                }
+            }
+
+            // 2. 检测非提权实时抓包能力
+            bool canLiveCapture = false;
+            std::string captureCapabilityReason;
+            if (!tsharkInstalled) {
+                resolvedPath.clear();
+                captureCapabilityReason = "tshark is not installed or not found in PATH";
+            } else {
+                std::string listOut = runAndCapture("\"" + resolvedPath + "\" -D");
+                bool hasPermissionError =
+                    (listOut.find("permission") != std::string::npos ||
+                     listOut.find("Permission") != std::string::npos ||
+                     listOut.find("denied") != std::string::npos ||
+                     listOut.find("ChmodBPF") != std::string::npos);
+
+                bool hasInterface = false;
+                std::istringstream iss(listOut);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    line = trimStr(line);
+                    if (line.size() >= 3 && std::isdigit(static_cast<unsigned char>(line[0])) && line.find(". ") != std::string::npos) {
+                        hasInterface = true;
+                        break;
+                    }
+                }
+
+                if (hasInterface && !hasPermissionError) {
+                    canLiveCapture = true;
+                    captureCapabilityReason = "Live capture available";
+                } else {
+#ifdef __APPLE__
+                    captureCapabilityReason = "Live capture unavailable without BPF permissions (install Wireshark ChmodBPF)";
+#elif defined(_WIN32)
+                    captureCapabilityReason = "Live capture unavailable (check Npcap driver and non-admin capture settings)";
+#else
+                    captureCapabilityReason = "Live capture unavailable without packet capture permissions (add user to wireshark group or grant dumpcap capabilities)";
+#endif
+                }
+            }
+
+            std::string mode = (tsharkInstalled && canLiveCapture) ? "full" : "offline-only";
+
+            rapidjson::Document resDoc;
+            rapidjson::Document::AllocatorType& allocator = resDoc.GetAllocator();
+            resDoc.SetObject();
+            resDoc.AddMember("tsharkInstalled", tsharkInstalled, allocator);
+            resDoc.AddMember("tsharkPath", rapidjson::Value(resolvedPath.c_str(), allocator), allocator);
+            resDoc.AddMember("tsharkVersion", rapidjson::Value(tsharkVersion.c_str(), allocator), allocator);
+            resDoc.AddMember("canLiveCapture", canLiveCapture, allocator);
+            resDoc.AddMember("captureCapabilityReason", rapidjson::Value(captureCapabilityReason.c_str(), allocator), allocator);
+            resDoc.AddMember("mode", rapidjson::Value(mode.c_str(), allocator), allocator);
+            sendJsonResponse(res, resDoc);
+        }
+        catch (const std::exception& e) {
             sendErrorResponse(res, ERROR_INTERNAL_WRONG);
         }
     }

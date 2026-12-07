@@ -54,6 +54,7 @@ public:
     ~TSharkManager();
 
     WORK_STATUS getWorkStatus();
+    std::string getTsharkPath() const { return tsharkPath; }
 
     // 开始抓包
     bool startCapture(std::string adapterName);

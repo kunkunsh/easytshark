@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <atomic>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -55,6 +56,54 @@ typedef pid_t PID_T;
 class ProcessUtil {
 
 public:
+    static constexpr size_t MAX_TRACKED_CHILDREN = 64;
+
+    static std::atomic<PID_T>* trackedChildPids() {
+        static std::atomic<PID_T> pids[MAX_TRACKED_CHILDREN]{};
+        return pids;
+    }
+
+    static void RegisterChildPid(PID_T pid) {
+        if (pid <= 0) return;
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T expected = 0;
+            if (pids[i].compare_exchange_strong(expected, pid)) {
+                return;
+            }
+        }
+    }
+
+    static void UnregisterChildPid(PID_T pid) {
+        if (pid <= 0) return;
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T expected = pid;
+            pids[i].compare_exchange_strong(expected, 0);
+        }
+    }
+
+    // 异步信号安全地终止由本进程派生并跟踪的子进程
+    static void KillTrackedChildren() {
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T pid = pids[i].exchange(0);
+            if (pid > 0) {
+#ifdef _WIN32
+                HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (hProcess != nullptr) {
+                    TerminateProcess(hProcess, 1);
+                    CloseHandle(hProcess);
+                }
+#else
+                if (kill(pid, 0) == 0) {
+                    kill(pid, SIGTERM);
+                }
+#endif
+            }
+        }
+    }
+
     // Linux/Mac版本
 #if defined(__unix__) || defined(__APPLE__)
     static FILE* PopenEx(std::string command, PID_T* pidOut = nullptr) {
@@ -89,6 +138,7 @@ public:
         close(pipefd[1]);
         pipeFp = fdopen(pipefd[0], "r");
 
+        RegisterChildPid(pid);
         if (pidOut) {
             *pidOut = pid;
         }
@@ -97,7 +147,7 @@ public:
     }
 
     static int Kill(PID_T pid) {
-
+        UnregisterChildPid(pid);
         int ret = 0;
         while (true) {
             int x = kill(pid, 0);
@@ -112,15 +162,12 @@ public:
         //return kill(pid, SIGTERM);
     }
 
-    // 批量根据进程名杀死进程
-    static void KillAll(const char* name) {
-        std::string cmd = "killall -9 ";
-        cmd += name;
-        std::system(cmd.c_str());
-    }
-
     static PID_T WaitPid(PID_T pid, int* status, int options) {
-        return waitpid(pid, status, options);
+        PID_T ret = waitpid(pid, status, options);
+        if (ret > 0) {
+            UnregisterChildPid(pid);
+        }
+        return ret;
     }
 
     static void SetCurrentThreadName(std::string name) {
@@ -195,6 +242,7 @@ public:
         CloseHandle(hWritePipe);
 
         // 返回子进程 PID
+        RegisterChildPid(piProcInfo.dwProcessId);
         if (pidOut) {
             *pidOut = piProcInfo.dwProcessId;
         }
@@ -213,7 +261,7 @@ public:
     }
 
     static int Kill(PID_T pid) {
-
+        UnregisterChildPid(pid);
         // 打开指定进程
         HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
         if (hProcess == nullptr) {
@@ -276,6 +324,7 @@ public:
         }
 
         CloseHandle(hProcess);
+        UnregisterChildPid(pid);
         return pid;
     }
 

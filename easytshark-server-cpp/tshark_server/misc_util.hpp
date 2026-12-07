@@ -100,17 +100,105 @@ public:
     }
 
 
+    // 规范化目录路径，确保以路径分隔符结尾
+    static std::string ensureTrailingSlash(std::string path) {
+        if (!path.empty() && path.back() != '/' && path.back() != '\\') {
+#ifdef _WIN32
+            path += "\\";
+#else
+            path += "/";
+#endif
+        }
+        return path;
+    }
+
+    static std::string& customDataDirStorage() {
+        static std::string customDir;
+        return customDir;
+    }
+
+    static std::string& customResourceDirStorage() {
+        static std::string customResDir;
+        return customResDir;
+    }
+
+    static void setDefaultDataDir(const std::string& path) {
+        if (!path.empty()) {
+            customDataDirStorage() = ensureTrailingSlash(path);
+            createDirectory(customDataDirStorage());
+        }
+    }
+
+    static void setResourceDir(const std::string& path) {
+        if (!path.empty()) {
+            customResourceDirStorage() = ensureTrailingSlash(path);
+        }
+    }
+
+    static std::string getResourceDir() {
+        const std::string& explicitDir = customResourceDirStorage();
+        if (!explicitDir.empty()) {
+            return explicitDir;
+        }
+        const char* envResDir = std::getenv("EASYTSHARK_RESOURCE_DIR");
+        if (envResDir != nullptr && envResDir[0] != '\0') {
+            return ensureTrailingSlash(std::string(envResDir));
+        }
+        return "";
+    }
+
+    // 按优先级解析资源文件：resource_dir -> executableDir -> data_dir
+    static std::string resolveResourceFile(const std::string& filename, const std::string& executableDir = "") {
+        std::vector<std::string> candidates;
+        std::string resDir = getResourceDir();
+        if (!resDir.empty()) {
+            candidates.push_back(resDir + filename);
+        }
+        if (!executableDir.empty()) {
+            candidates.push_back(ensureTrailingSlash(executableDir) + filename);
+        }
+        candidates.push_back(getDefaultDataDir() + filename);
+
+        for (const auto& candidate : candidates) {
+            if (fileExists(candidate)) {
+                return candidate;
+            }
+        }
+        return "";
+    }
+
     // 获取数据存储目录
     static std::string getDefaultDataDir() {
+        const std::string& explicitDir = customDataDirStorage();
+        if (!explicitDir.empty()) {
+            createDirectory(explicitDir);
+            return explicitDir;
+        }
+
         static std::string dir = "";
         if (!dir.empty()) {
             return dir;
         }
+
+        const char* envDataDir = std::getenv("EASYTSHARK_DATA_DIR");
+        if (envDataDir == nullptr || envDataDir[0] == '\0') {
+            envDataDir = std::getenv("KUNKUN_DATA_DIR");
+        }
+        if (envDataDir != nullptr && envDataDir[0] != '\0') {
+            dir = ensureTrailingSlash(std::string(envDataDir));
+            createDirectory(dir);
+            return dir;
+        }
+
 #ifdef _WIN32
-        dir = std::string(std::getenv("APPDATA")) + "\\easytshark\\";
+        const char* appData = std::getenv("APPDATA");
+        std::string base = (appData != nullptr && appData[0] != '\0') ? std::string(appData) : ".";
+        dir = ensureTrailingSlash(base) + "easytshark\\";
         dir = MiscUtil::ANSIToUTF8String(dir);      // Windows平台获取的环境变量默认是ANSI编码的，如果遇到中文会出问题，需要转换一下
 #else
-        dir = std::string(std::getenv("HOME")) + "/easytshark/";
+        const char* home = std::getenv("HOME");
+        std::string base = (home != nullptr && home[0] != '\0') ? std::string(home) : ".";
+        dir = ensureTrailingSlash(base) + "easytshark/";
 #endif
 
         createDirectory(dir);
