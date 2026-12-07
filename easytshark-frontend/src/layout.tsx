@@ -1,8 +1,8 @@
 import React, { useState, useRef, useMemo, useEffect, useContext } from 'react';
 import { Switch, Route, Redirect, useHistory } from 'react-router-dom';
-import { Drawer, Layout, Menu, Spin } from '@arco-design/web-react';
+import { Drawer, Layout, Menu, Message, Spin } from '@arco-design/web-react';
 import FlowDetails from './pages/flow/components/FlowDetails';
-import { openFileDialog } from '@/platform/shell';
+import { openFileDialog, uploadCaptureFile } from '@/platform/shell';
 import cs from 'classnames';
 import {
   IconCodeSandbox,
@@ -229,12 +229,11 @@ function PageLayout() {
           if (selected.kind === 'path') {
             await apiPost('/api/analysisFile', { filePath: selected.path })
           } else {
-            const formData = new FormData();
-            formData.append('file', selected.file);
-            await apiPost('/api/uploadAndAnalysis', formData);
+            await uploadCaptureFile(selected.file);
           }
           setRefreshLoading(1)
-        } catch {
+        } catch (error: any) {
+          Message.error(error?.message || (typeof error === 'string' ? error : '文件分析失败'));
           setRefreshLoading(1)
         }
       }

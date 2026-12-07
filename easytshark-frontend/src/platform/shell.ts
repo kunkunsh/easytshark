@@ -33,6 +33,7 @@ export interface SaveFileResult {
 }
 
 const PCAP_ACCEPT = '.pcap,.pcapng,.cap';
+const ALLOWED_CAPTURE_EXTENSIONS = ['.pcap', '.pcapng', '.cap'];
 const EXTERNAL_URL_PATTERN = /^https?:\/\//i;
 const BROWSER_SAVE_UNSUPPORTED_MSG =
   '浏览器模式暂不支持无路径保存，请使用导出/下载端点或桌面保存桥接';
@@ -318,11 +319,25 @@ export async function saveFile(options: SaveFileOptions = {}): Promise<SaveFileR
   }
 
   if (options.savePacketPayload && typeof document !== 'undefined') {
-    const response = await apiPost<Blob | ArrayBuffer | Record<string, any>>(
-      '/api/savePacket',
-      options.savePacketPayload,
-      { responseType: 'blob' }
-    );
+    let response: Blob | ArrayBuffer | Record<string, any>;
+    try {
+      response = await apiPost<Blob | ArrayBuffer | Record<string, any>>(
+        '/api/savePacket',
+        options.savePacketPayload,
+        { responseType: 'blob', silentError: true }
+      );
+    } catch (error: any) {
+      const errData = error?.response?.data;
+      if (errData instanceof Blob) {
+        const text = await readBlobText(errData);
+        const jsonError = extractJsonSaveError(text);
+        return { saved: false, error: jsonError || BROWSER_SAVE_UNSUPPORTED_MSG };
+      }
+      if (errData && typeof errData === 'object' && typeof errData.msg === 'string') {
+        return { saved: false, error: errData.msg.trim() || BROWSER_SAVE_UNSUPPORTED_MSG };
+      }
+      return { saved: false, error: error?.message || BROWSER_SAVE_UNSUPPORTED_MSG };
+    }
 
     if (response instanceof Blob) {
       const contentType = (response.type || '').toLowerCase();
@@ -442,5 +457,56 @@ export async function getEnvironmentStatus(): Promise<EnvironmentStatus> {
         '无法连接到后端服务或 tshark 环境未就绪，请检查服务状态；离线 PCAP 分析将在后端就绪后可用。',
       mode: 'unavailable'
     };
+  }
+}
+
+export function isSupportedCaptureFilename(filename: string): boolean {
+  const trimmed = (filename || '').trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  return ALLOWED_CAPTURE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export async function uploadCaptureFile(
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  if (!file) {
+    throw new Error('请选择要上传的抓包文件');
+  }
+  if (!isSupportedCaptureFilename(file.name)) {
+    throw new Error('仅支持上传 .pcap、.pcapng、.cap 格式的抓包文件');
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+
+  try {
+    await apiPost('/api/uploadAndAnalysis', formData, {
+      timeout: 120000,
+      silentError: true,
+      onUploadProgress: (progressEvent: any) => {
+        if (!onProgress) {
+          return;
+        }
+        const total = progressEvent?.total;
+        const loaded = progressEvent?.loaded;
+        if (typeof total === 'number' && total > 0 && typeof loaded === 'number') {
+          const percent = Math.min(100, Math.max(0, Math.round((loaded / total) * 100)));
+          onProgress(percent);
+        }
+      }
+    });
+  } catch (error: any) {
+    const serverMsg = error?.response?.data?.msg;
+    if (typeof serverMsg === 'string' && serverMsg.trim()) {
+      throw new Error(serverMsg.trim());
+    }
+    if (typeof error === 'string' && error.trim()) {
+      throw new Error(error.trim());
+    }
+    throw new Error(error?.message || '文件上传或分析失败');
   }
 }

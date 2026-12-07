@@ -54,6 +54,8 @@ public:
     ~TSharkManager();
 
     WORK_STATUS getWorkStatus();
+    bool tryBeginAnalysis();
+    void cancelBeginAnalysis();
     std::string getTsharkPath() const { return tsharkPath; }
 
     // 开始抓包
