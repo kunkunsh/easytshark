@@ -1,0 +1,231 @@
+name: Build and Pack
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-cpp:
+    name: Build tshark_server (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-14
+            cmake_args: "-DCMAKE_OSX_ARCHITECTURES=arm64"
+            bin_name: tshark_server
+          - target: darwin-x64
+            runner: macos-14
+            cmake_args: "-DCMAKE_OSX_ARCHITECTURES=x86_64"
+            bin_name: tshark_server
+          - target: linux-x64-gnu
+            runner: ubuntu-24.04
+            cmake_args: ""
+            bin_name: tshark_server
+          - target: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            cmake_args: ""
+            bin_name: tshark_server
+          - target: win32-x64
+            runner: windows-2022
+            cmake_args: "-A x64"
+            bin_name: tshark_server.exe
+          - target: win32-arm64
+            runner: windows-2022
+            cmake_args: "-A ARM64"
+            bin_name: tshark_server.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S easytshark-server-cpp -B build-cpp -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+
+      - name: Build tshark_server
+        run: cmake --build build-cpp --config Release --parallel
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p staged/${{ matrix.target }}
+          if [ -f "build-cpp/Release/${{ matrix.bin_name }}" ]; then
+            cp "build-cpp/Release/${{ matrix.bin_name }}" "staged/${{ matrix.target }}/${{ matrix.bin_name }}"
+          else
+            cp "build-cpp/${{ matrix.bin_name }}" "staged/${{ matrix.target }}/${{ matrix.bin_name }}"
+          fi
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tshark_server-${{ matrix.target }}
+          path: staged/${{ matrix.target }}/${{ matrix.bin_name }}
+
+  build-frontend-and-sidecar:
+    name: Build Frontend & Kunkun Sidecar
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build frontend
+        working-directory: easytshark-frontend
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build
+
+      - name: Build and test kunkun-plugin sidecar
+        working-directory: kunkun-plugin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test
+
+      - name: Upload frontend build
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: easytshark-frontend/build
+
+      - name: Upload sidecar build
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-build
+          path: kunkun-plugin/dist/sidecar.mjs
+
+  pack-and-verify:
+    name: Pack npm & Kunkun .tgz
+    needs: [build-cpp, build-frontend-and-sidecar]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tshark_server-*
+          path: staged-binaries
+          merge-multiple: false
+
+      - name: Normalize staged binary layout
+        run: |
+          for dir in staged-binaries/tshark_server-*; do
+            target="${dir#staged-binaries/tshark_server-}"
+            mkdir -p "staged-binaries/${target}"
+            mv "${dir}"/* "staged-binaries/${target}/"
+            rmdir "${dir}"
+          done
+          ls -la staged-binaries/*
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build
+          path: easytshark-frontend/build
+
+      - name: Download sidecar build
+        uses: actions/download-artifact@v4
+        with:
+          name: sidecar-build
+          path: kunkun-plugin/dist
+
+      - name: Install kunkun-plugin dependencies for packaging tests
+        working-directory: kunkun-plugin
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage npm platform binaries & run npm pack --dry-run
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const { execFileSync } = require("node:child_process");
+
+            const map = [
+              ["darwin-arm64", "easytshark-darwin-arm64", "tshark_server"],
+              ["darwin-x64", "easytshark-darwin-x64", "tshark_server"],
+              ["linux-x64-gnu", "easytshark-linux-x64", "tshark_server"],
+              ["linux-arm64-gnu", "easytshark-linux-arm64", "tshark_server"],
+              ["win32-x64", "easytshark-win32-x64", "tshark_server.exe"],
+              ["win32-arm64", "easytshark-win32-arm64", "tshark_server.exe"],
+            ];
+
+            for (const [target, pkgDirName, binName] of map) {
+              const src = path.join("staged-binaries", target, binName);
+              const pkgDir = path.join("packages", pkgDirName);
+              const destDir = path.join(pkgDir, "bin");
+              fs.mkdirSync(destDir, { recursive: true });
+              const dest = path.join(destDir, binName);
+              fs.copyFileSync(src, dest);
+              if (!binName.endsWith(".exe")) {
+                fs.chmodSync(dest, 0o755);
+              }
+              const sha = crypto.createHash("sha256").update(fs.readFileSync(dest)).digest("hex");
+              fs.writeFileSync(
+                path.join(pkgDir, "checksums.json"),
+                JSON.stringify({ [`bin/${binName}`]: sha, [binName]: sha }, null, 2) + "\n",
+              );
+              execFileSync("npm", ["pack", "--dry-run"], { cwd: pkgDir, stdio: "inherit" });
+            }
+
+            const metaPkgDir = path.join("packages", "easytshark");
+            const metaWebDir = path.join(metaPkgDir, "dist", "web");
+            const metaResourcesDir = path.join(metaPkgDir, "resources");
+            fs.mkdirSync(metaWebDir, { recursive: true });
+            fs.mkdirSync(metaResourcesDir, { recursive: true });
+            fs.cpSync("easytshark-frontend/build", metaWebDir, { recursive: true });
+            const fieldsDbCandidates = [
+              "easytshark-server-cpp/tshark_server/tshark_fields.db",
+              "easytshark-frontend/resources/tshark_mac/tshark_fields.db",
+            ];
+            const fieldsDbSrc = fieldsDbCandidates.find((p) => fs.existsSync(p));
+            if (fieldsDbSrc) {
+              fs.copyFileSync(fieldsDbSrc, path.join(metaResourcesDir, "tshark_fields.db"));
+            }
+            const ip2regionSrc = "easytshark-server-cpp/tshark_server/third_library/ip2region/ip2region.xdb";
+            if (fs.existsSync(ip2regionSrc)) {
+              fs.copyFileSync(ip2regionSrc, path.join(metaResourcesDir, "ip2region.xdb"));
+            }
+            try {
+              execFileSync("npm", ["pack", "--dry-run"], { cwd: metaPkgDir, stdio: "inherit" });
+            } finally {
+              fs.rmSync(path.join(metaPkgDir, "dist"), { recursive: true, force: true });
+              fs.rmSync(metaResourcesDir, { recursive: true, force: true });
+            }
+          '
+
+      - name: Bundle and validate Kunkun .tgz
+        run: |
+          node scripts/pack-kunkun.mjs \
+            --binaries-dir staged-binaries \
+            --strict-targets \
+            --out dist/easytshark-kunkun.tgz
+          ls -lh dist/easytshark-kunkun.tgz
+
+      - name: Run packaging tests
+        run: node --test tests/packaging/*.test.mjs
+
+      - name: Upload Kunkun .tgz artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: easytshark-kunkun-tgz
+          path: dist/easytshark-kunkun.tgz

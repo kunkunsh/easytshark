@@ -1,0 +1,21 @@
+{
+  "name": "@kunkunsh/easytshark-darwin-x64",
+  "version": "0.1.0",
+  "description": "EasyTshark native tshark_server binary for macOS Intel x64.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kunkunsh/easytshark.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/**",
+    "checksums.json",
+    "LICENSE"
+  ]
+}
