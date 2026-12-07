@@ -78,6 +78,34 @@ public:
                 return output;
             };
 
+            auto runAndCaptureArgs = [&](const std::vector<std::string>& args) -> std::string {
+#ifdef _WIN32
+                std::string cmd;
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (i > 0) cmd += ' ';
+                    std::string escaped;
+                    for (char c : args[i]) {
+                        if (c == '"') escaped += "\\\"";
+                        else escaped += c;
+                    }
+                    cmd += "\"" + escaped + "\"";
+                }
+                return runAndCapture(cmd);
+#else
+                std::string output;
+                FILE* pipe = ProcessUtil::PopenArgs(args);
+                if (!pipe) {
+                    return output;
+                }
+                char buffer[1024];
+                while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+                    output += buffer;
+                }
+                fclose(pipe);
+                return output;
+#endif
+            };
+
             auto trimStr = [](std::string s) -> std::string {
                 while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
                     s.pop_back();
@@ -140,7 +168,7 @@ public:
             bool tsharkInstalled = false;
             std::string tsharkVersion;
             if (!resolvedPath.empty()) {
-                std::string verOut = runAndCapture("\"" + resolvedPath + "\" --version");
+                std::string verOut = runAndCaptureArgs({resolvedPath, "--version"});
                 std::istringstream iss(verOut);
                 std::string firstLine;
                 if (std::getline(iss, firstLine)) {
@@ -159,7 +187,7 @@ public:
                 resolvedPath.clear();
                 captureCapabilityReason = "tshark is not installed or not found in PATH";
             } else {
-                std::string listOut = runAndCapture("\"" + resolvedPath + "\" -D");
+                std::string listOut = runAndCaptureArgs({resolvedPath, "-D"});
                 bool hasPermissionError =
                     (listOut.find("permission") != std::string::npos ||
                      listOut.find("Permission") != std::string::npos ||

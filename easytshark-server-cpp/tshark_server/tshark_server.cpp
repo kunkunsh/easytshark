@@ -3,10 +3,13 @@
 #include <sys/stat.h>
 #endif
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <thread>
 #include <vector>
 #include "tshark_manager.h"
@@ -65,11 +68,11 @@ void ShutdownHandler_Unix(int /*signum*/) {
 
 // 信号处理函数（只允许调用异步信号安全的函数）
 void CrashHandler_Unix(int signum) {
+    // 先关闭本进程派生的子进程（异步信号安全），避免 WriteCoreDump 异常时漏杀
+    ProcessUtil::KillTrackedChildren();
+
     // 生成dump文件
     TsharkCrashHandler::WriteCoreDump();
-
-    // 崩溃时，仅关闭本进程派生的子进程
-    ProcessUtil::KillTrackedChildren();
 
     // 直接退出，不调用标准库函数
     _exit(1);
@@ -95,14 +98,46 @@ void SetupSignalHandlers() {
     sigaction(SIGINT,  &termSa, NULL);
     sigaction(SIGTERM, &termSa, NULL);
 
-    // 处理SIGCHLD消息，防止子进程变成僵尸进程
-    signal(SIGCHLD, [](int /*signum*/) {
-        int status;
-        while (waitpid(-1, &status, WNOHANG) > 0);
-    });
+    // 处理SIGCHLD消息，防止子进程变成僵尸进程并释放 trackedChildPids 槽位
+    struct sigaction chldSa;
+    memset(&chldSa, 0, sizeof(chldSa));
+    chldSa.sa_handler = [](int /*signum*/) {
+        int savedErrno = errno;
+        int status = 0;
+        pid_t reaped = 0;
+        while ((reaped = waitpid(-1, &status, WNOHANG)) > 0) {
+            ProcessUtil::UnregisterChildPid(reaped);
+        }
+        errno = savedErrno;
+    };
+    sigemptyset(&chldSa.sa_mask);
+    chldSa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &chldSa, NULL);
 }
 
 #endif
+
+static bool parseStrictInt(const std::string& str, long long minVal, long long maxVal, long long& outVal) {
+    if (str.empty()) {
+        return false;
+    }
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char* endPtr = nullptr;
+    long long val = std::strtoll(str.c_str(), &endPtr, 10);
+    if (errno == ERANGE || endPtr == str.c_str() || *endPtr != '\0') {
+        return false;
+    }
+    if (val < minVal || val > maxVal) {
+        return false;
+    }
+    outVal = val;
+    return true;
+}
 
 int main(int argc, char* argv[]) {
 
@@ -125,12 +160,23 @@ int main(int argc, char* argv[]) {
                 val = val.substr(0, spacePos);
             }
             if (!val.empty()) {
-                pid = static_cast<PID_T>(std::stoi(val));
+                long long parsedPid = 0;
+                if (!parseStrictInt(val, 0, std::numeric_limits<int>::max(), parsedPid)) {
+                    std::cerr << "Invalid --uipid value '" << val << "': expected non-negative integer" << std::endl;
+                    return 1;
+                }
+                pid = static_cast<PID_T>(parsedPid);
             }
         } else if (arg.rfind("--tshark_path=", 0) == 0) {
             tsharkPath = arg.substr(14);
         } else if (arg.rfind("--port=", 0) == 0) {
-            port = std::stoi(arg.substr(7));
+            std::string portStr = arg.substr(7);
+            long long parsedPort = 0;
+            if (!parseStrictInt(portStr, 0, 65535, parsedPort)) {
+                std::cerr << "Invalid --port value '" << portStr << "': expected integer in range 0..65535" << std::endl;
+                return 1;
+            }
+            port = static_cast<int>(parsedPort);
         } else if (arg.rfind("--data_dir=", 0) == 0) {
             dataDir = arg.substr(11);
         } else if (arg.rfind("--resource_dir=", 0) == 0) {

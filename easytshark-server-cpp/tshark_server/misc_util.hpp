@@ -216,22 +216,40 @@ public:
     }
 
     static bool createDirectory(const std::string& path) {
+        std::string normalized = path;
+        while (normalized.size() > 1 && (normalized.back() == '/' || normalized.back() == '\\')) {
+#ifdef _WIN32
+            if (normalized.size() == 3 && normalized[1] == ':') {
+                break;
+            }
+#endif
+            normalized.pop_back();
+        }
+        if (normalized.empty()) {
+            return false;
+        }
+
         // 如果目录已存在，则直接返回 true
-        if (directoryExists(path)) {
+        if (directoryExists(normalized)) {
             return true;
         }
 
         // 尝试创建父目录
-        size_t pos = path.find_last_of("/\\");
-        if (pos != std::string::npos) {
-            std::string parentDir = path.substr(0, pos);
+        size_t pos = normalized.find_last_of("/\\");
+        if (pos != std::string::npos && pos > 0) {
+            std::string parentDir = normalized.substr(0, pos);
+#ifdef _WIN32
+            if (parentDir.size() == 2 && parentDir[1] == ':') {
+                parentDir += "\\";
+            }
+#endif
             if (!createDirectory(parentDir)) {
                 return false;
             }
         }
 
         // 创建当前目录
-        if (make_dir(path) == 0) {
+        if (make_dir(normalized) == 0 || directoryExists(normalized)) {
             return true;
         } else {
             perror("Error creating directory");

@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <string>
+#include <vector>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -115,8 +116,14 @@ public:
             return nullptr;
         }
 
+        sigset_t chldSet, oldSet;
+        sigemptyset(&chldSet);
+        sigaddset(&chldSet, SIGCHLD);
+        pthread_sigmask(SIG_BLOCK, &chldSet, &oldSet);
+
         pid_t pid = fork();
         if (pid == -1) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
             perror("fork");
             close(pipefd[0]);
             close(pipefd[1]);
@@ -125,6 +132,7 @@ public:
 
         if (pid == 0) {
             // 子进程
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
             close(pipefd[0]);  // 关闭读端
             dup2(pipefd[1], STDOUT_FILENO); // 将 stdout 重定向到管道
             dup2(pipefd[1], STDERR_FILENO); // 将 stderr 重定向到管道
@@ -134,11 +142,72 @@ public:
             _exit(1);  // execl失败
         }
 
+        // 先注册再解除 SIGCHLD 阻塞，避免子进程秒退时被 SIGCHLD 先一步回收导致槽位泄漏
+        RegisterChildPid(pid);
+        pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+
         // 父进程将读取管道，关闭写端
         close(pipefd[1]);
         pipeFp = fdopen(pipefd[0], "r");
 
+        if (pidOut) {
+            *pidOut = pid;
+        }
+
+        return pipeFp;
+    }
+
+    static FILE* PopenArgs(const std::vector<std::string>& args, PID_T* pidOut = nullptr) {
+        if (args.empty()) {
+            return nullptr;
+        }
+
+        int pipefd[2] = { 0 };
+        FILE* pipeFp = nullptr;
+
+        if (pipe(pipefd) == -1) {
+            perror("pipe");
+            return nullptr;
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        sigset_t chldSet, oldSet;
+        sigemptyset(&chldSet);
+        sigaddset(&chldSet, SIGCHLD);
+        pthread_sigmask(SIG_BLOCK, &chldSet, &oldSet);
+
+        pid_t pid = fork();
+        if (pid == -1) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+            perror("fork");
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return nullptr;
+        }
+
+        if (pid == 0) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+
+            execvp(argv[0], argv.data());
+            _exit(1);
+        }
+
         RegisterChildPid(pid);
+        pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+
+        close(pipefd[1]);
+        pipeFp = fdopen(pipefd[0], "r");
+
         if (pidOut) {
             *pidOut = pid;
         }
@@ -147,6 +216,9 @@ public:
     }
 
     static int Kill(PID_T pid) {
+        if (pid <= 0) {
+            return -1;
+        }
         UnregisterChildPid(pid);
         int ret = 0;
         while (true) {
@@ -163,9 +235,12 @@ public:
     }
 
     static PID_T WaitPid(PID_T pid, int* status, int options) {
+        if (pid <= 0) {
+            return -1;
+        }
         PID_T ret = waitpid(pid, status, options);
         if (ret > 0) {
-            UnregisterChildPid(pid);
+            UnregisterChildPid(ret);
         }
         return ret;
     }
@@ -261,6 +336,9 @@ public:
     }
 
     static int Kill(PID_T pid) {
+        if (pid <= 0) {
+            return -1;
+        }
         UnregisterChildPid(pid);
         // 打开指定进程
         HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);

@@ -239,8 +239,11 @@ void TSharkManager::stopCapture() {
         stopFlag = true;
 
         // 然后停止tshark进程
-        ProcessUtil::Kill(captureTSharkPid);
-        ProcessUtil::WaitPid(captureTSharkPid, nullptr, 0);
+        if (captureTSharkPid > 0) {
+            ProcessUtil::Kill(captureTSharkPid);
+            ProcessUtil::WaitPid(captureTSharkPid, nullptr, 0);
+            captureTSharkPid = 0;
+        }
 
         // 等待抓包处理线程退出
         captureWorkThread->join();
@@ -290,30 +293,32 @@ void TSharkManager::captureWorkThreadEntry(std::string adapterName) {
     // 下面循环退出有3种情况：1、主动停止抓包；2、tshark已退出；3、抓包超过上限
     char buffer[4096] = {0};
     long long packetOffset = 24;
-    while (fgets(buffer, sizeof(buffer), pipe) != nullptr && !stopFlag && packetOffset < MAX_PACKET_PROCESS) {
+    if (pipe != nullptr) {
+        while (fgets(buffer, sizeof(buffer), pipe) != nullptr && !stopFlag && packetOffset < MAX_PACKET_PROCESS) {
 
-        if (strlen(buffer) > 4090) {
-            LOG_F(WARNING, "packet line too long: %s", buffer);
+            if (strlen(buffer) > 4090) {
+                LOG_F(WARNING, "packet line too long: %s", buffer);
+            }
+            std::string line(buffer);
+            std::shared_ptr<PacketInfo> packetInfo = parsePacket(line);
+            if (packetInfo) {
+
+                // 计算数据包在pcap文件中的偏移信息，注意修正数据包相关的位置和编号
+                packetInfo->fileOffset = packetOffset;
+                packetOffset = packetOffset + packetInfo->capLength + 16;
+
+                processPacket(packetInfo);
+            } else if (line.find("Capturing on") != std::string::npos) {
+                // 忽略 tshark 抓包输出的第一行，例如：Capturing on 'Wi-Fi: en0'
+                continue;
+            } else {
+                LOG_F(ERROR, "packet parse error: %s", line.c_str());
+                break;
+            }
+            memset(buffer, 0, sizeof(buffer));
         }
-        std::string line(buffer);
-        std::shared_ptr<PacketInfo> packetInfo = parsePacket(line);
-        if (packetInfo) {
-
-            // 计算数据包在pcap文件中的偏移信息，注意修正数据包相关的位置和编号
-            packetInfo->fileOffset = packetOffset;
-            packetOffset = packetOffset + packetInfo->capLength + 16;
-
-            processPacket(packetInfo);
-        } else if (line.find("Capturing on") != std::string::npos) {
-            // 忽略 tshark 抓包输出的第一行，例如：Capturing on 'Wi-Fi: en0'
-            continue;
-        } else {
-            LOG_F(ERROR, "packet parse error: %s", line.c_str());
-            break;
-        }
-        memset(buffer, 0, sizeof(buffer));
+        fclose(pipe);
     }
-    fclose(pipe);
 
     if (packetOffset >= MAX_PACKET_PROCESS) {
         LOG_F(INFO, "抓包已超过 %ld MB，已停止抓包", MAX_PACKET_PROCESS / 1024 / 1024);
@@ -325,8 +330,11 @@ void TSharkManager::captureWorkThreadEntry(std::string adapterName) {
         stopFlag = true;
 
         // 停止tshark
-        ProcessUtil::Kill(captureTSharkPid);
-        ProcessUtil::WaitPid(captureTSharkPid, nullptr, 0);
+        if (captureTSharkPid > 0) {
+            ProcessUtil::Kill(captureTSharkPid);
+            ProcessUtil::WaitPid(captureTSharkPid, nullptr, 0);
+            captureTSharkPid = 0;
+        }
 
         // 停止存储线程
         storageThread->join();
