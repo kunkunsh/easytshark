@@ -245,6 +245,9 @@ describe('platform/shell', () => {
     expect(isSupportedCaptureFilename('trace.PCAPNG')).toBe(true);
     expect(isSupportedCaptureFilename('dump.cap')).toBe(true);
     expect(isSupportedCaptureFilename('malware.exe')).toBe(false);
+    expect(isSupportedCaptureFilename('../../evil.pcap')).toBe(false);
+    expect(isSupportedCaptureFilename('dir/evil.pcap')).toBe(false);
+    expect(isSupportedCaptureFilename('dir\\evil.pcap')).toBe(false);
 
     const badFile = new File(['bad'], 'malware.exe', { type: 'application/octet-stream' });
     await expect(uploadCaptureFile(badFile)).rejects.toThrow(/仅支持上传/);

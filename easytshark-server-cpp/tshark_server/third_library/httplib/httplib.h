@@ -4254,7 +4254,9 @@ inline bool read_content_without_length(Stream &strm,
 
 template <typename T>
 inline bool read_content_chunked(Stream &strm, T &x,
-                                 ContentReceiverWithProgress out) {
+                                 ContentReceiverWithProgress out,
+                                 size_t payload_max_length,
+                                 bool &exceed_payload_max_length) {
   const auto bufsiz = 16;
   char buf[bufsiz];
 
@@ -4263,6 +4265,7 @@ inline bool read_content_chunked(Stream &strm, T &x,
   if (!line_reader.getline()) { return false; }
 
   unsigned long chunk_len;
+  size_t total_len = 0;
   while (true) {
     char *end_ptr;
 
@@ -4272,6 +4275,12 @@ inline bool read_content_chunked(Stream &strm, T &x,
     if (chunk_len == ULONG_MAX) { return false; }
 
     if (chunk_len == 0) { break; }
+
+    if (chunk_len > payload_max_length || total_len > payload_max_length - chunk_len) {
+      exceed_payload_max_length = true;
+      return false;
+    }
+    total_len += chunk_len;
 
     if (!read_content_with_length(strm, chunk_len, nullptr, out)) {
       return false;
@@ -4382,7 +4391,8 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
         auto exceed_payload_max_length = false;
 
         if (is_chunked_transfer_encoding(x.headers)) {
-          ret = read_content_chunked(strm, x, out);
+          ret = read_content_chunked(strm, x, out, payload_max_length,
+                                     exceed_payload_max_length);
         } else if (!has_header(x.headers, "Content-Length")) {
           ret = read_content_without_length(strm, out);
         } else {

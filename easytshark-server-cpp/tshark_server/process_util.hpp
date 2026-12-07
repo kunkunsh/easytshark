@@ -548,6 +548,147 @@ public:
 #endif
     }
 
+    // 直接通过 argv 数组执行外部程序（不经过 shell 解析，防止命令注入）
+    static bool ExecArgs(const std::vector<std::string>& args) {
+        if (args.empty() || args[0].empty()) {
+            return false;
+        }
+#ifdef _WIN32
+        auto utf8ToWide = [](const std::string& str) -> std::wstring {
+            if (str.empty()) return std::wstring();
+            int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
+            if (len <= 0) return std::wstring();
+            std::wstring out(static_cast<size_t>(len), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), &out[0], len);
+            return out;
+        };
+        auto quoteWinArg = [](const std::wstring& arg) -> std::wstring {
+            if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+                return arg;
+            }
+            std::wstring quoted = L"\"";
+            size_t backslashes = 0;
+            for (wchar_t ch : arg) {
+                if (ch == L'\\') {
+                    ++backslashes;
+                } else if (ch == L'"') {
+                    quoted.append(backslashes * 2 + 1, L'\\');
+                    quoted.push_back(L'"');
+                    backslashes = 0;
+                } else {
+                    quoted.append(backslashes, L'\\');
+                    quoted.push_back(ch);
+                    backslashes = 0;
+                }
+            }
+            quoted.append(backslashes * 2, L'\\');
+            quoted.push_back(L'"');
+            return quoted;
+        };
+
+        std::wstring cmdline;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) cmdline.push_back(L' ');
+            cmdline += quoteWinArg(utf8ToWide(args[i]));
+        }
+
+        PROCESS_INFORMATION piProcInfo;
+        STARTUPINFOW siStartInfo;
+        ZeroMemory(&piProcInfo, sizeof(PROCESS_INFORMATION));
+        ZeroMemory(&siStartInfo, sizeof(STARTUPINFOW));
+        siStartInfo.cb = sizeof(STARTUPINFOW);
+
+        if (!CreateProcessW(
+                nullptr,
+                &cmdline[0],
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                nullptr,
+                &siStartInfo,
+                &piProcInfo)) {
+            return false;
+        }
+        RegisterChildPid(piProcInfo.dwProcessId);
+        WaitForSingleObject(piProcInfo.hProcess, INFINITE);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(piProcInfo.hProcess, &exitCode);
+        UnregisterChildPid(piProcInfo.dwProcessId);
+        CloseHandle(piProcInfo.hProcess);
+        CloseHandle(piProcInfo.hThread);
+        return exitCode == 0;
+#else
+        int errPipe[2] = { -1, -1 };
+        if (pipe(errPipe) != 0) {
+            LOG_F(ERROR, "ExecArgs pipe() failed: errno=%d (%s)", errno, std::strerror(errno));
+            return false;
+        }
+        fcntl(errPipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const std::string& arg : args) {
+            argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            int savedErrno = errno;
+            close(errPipe[0]);
+            close(errPipe[1]);
+            LOG_F(ERROR, "ExecArgs fork() failed: errno=%d (%s)", savedErrno, std::strerror(savedErrno));
+            return false;
+        }
+
+        if (pid == 0) {
+            close(errPipe[0]);
+            execvp(argv[0], argv.data());
+            int execErrno = errno;
+            ssize_t ignored = write(errPipe[1], &execErrno, sizeof(execErrno));
+            (void)ignored;
+            close(errPipe[1]);
+            _exit(127);
+        }
+
+        RegisterChildPid(pid);
+        close(errPipe[1]);
+
+        int childErrno = 0;
+        ssize_t n = 0;
+        do {
+            n = read(errPipe[0], &childErrno, sizeof(childErrno));
+        } while (n == -1 && errno == EINTR);
+        close(errPipe[0]);
+
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        UnregisterChildPid(pid);
+
+        if (n == static_cast<ssize_t>(sizeof(childErrno))) {
+            LOG_F(ERROR, "ExecArgs execvp(\"%s\") failed: errno=%d (%s)",
+                  args[0].c_str(), childErrno, std::strerror(childErrno));
+            return false;
+        }
+        if (waited == pid) {
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        if (waited == -1 && errno == ECHILD) {
+            // Child was reaped by global SIGCHLD handler after successful execvp
+            return true;
+        }
+        LOG_F(ERROR, "ExecArgs waitpid(%d) failed: errno=%d (%s)",
+              static_cast<int>(pid), errno, std::strerror(errno));
+        return false;
+#endif
+    }
+
     // 判断进程是否为单例
     static bool IsSingleton() {
 #ifdef _WIN32

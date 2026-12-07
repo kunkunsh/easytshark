@@ -374,12 +374,14 @@ public:
     }
 
     static bool sanitizeUploadFilename(const std::string& rawFilename, std::string& outSanitizedName) {
-        if (rawFilename.empty() || rawFilename.find('\0') != std::string::npos) {
+        if (rawFilename.empty() || rawFilename.find('\0') != std::string::npos ||
+            rawFilename.find('/') != std::string::npos ||
+            rawFilename.find('\\') != std::string::npos ||
+            rawFilename.find("..") != std::string::npos) {
             return false;
         }
-        size_t slashPos = rawFilename.find_last_of("/\\");
-        std::string base = (slashPos == std::string::npos) ? rawFilename : rawFilename.substr(slashPos + 1);
-        if (base.empty() || base == "." || base == "..") {
+        const std::string& base = rawFilename;
+        if (base == "." || base == "..") {
             return false;
         }
         std::string cleaned;

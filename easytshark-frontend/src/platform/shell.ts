@@ -461,8 +461,12 @@ export async function getEnvironmentStatus(): Promise<EnvironmentStatus> {
 }
 
 export function isSupportedCaptureFilename(filename: string): boolean {
-  const trimmed = (filename || '').trim().toLowerCase();
-  return ALLOWED_CAPTURE_EXTENSIONS.some((ext) => trimmed.endsWith(ext));
+  const trimmed = (filename || '').trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  return ALLOWED_CAPTURE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 export async function uploadCaptureFile(

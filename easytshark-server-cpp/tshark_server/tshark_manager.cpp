@@ -197,6 +197,22 @@ WORK_STATUS TSharkManager::getWorkStatus() {
     return workStatus;
 }
 
+bool TSharkManager::tryBeginAnalysis() {
+    std::unique_lock<std::recursive_mutex> lock(workStatusLock);
+    if (workStatus != STATUS_IDLE) {
+        return false;
+    }
+    workStatus = STATUS_ANALYSIS_FILE;
+    return true;
+}
+
+void TSharkManager::cancelBeginAnalysis() {
+    std::unique_lock<std::recursive_mutex> lock(workStatusLock);
+    if (workStatus == STATUS_ANALYSIS_FILE) {
+        workStatus = STATUS_IDLE;
+    }
+}
+
 // 开始抓包分析
 bool TSharkManager::startCapture(std::string adapterName) {
 
@@ -1144,10 +1160,18 @@ bool TSharkManager::savePacket(std::string savePath) {
 
 // 另存筛选结果数据包
 bool TSharkManager::saveFilterPacket(std::string savePath, std::string filter) {
-    //std::string targetFile = savePath + "/" + MiscUtil::getPcapNameByCurrentTimestamp(false);
-    std::string cmd = tsharkPath + " -r \"" + currentPcapFilePath + "\" -Y " + filter + " -w" + savePath;
-    if (!ProcessUtil::Exec(cmd)) {
-        LOG_F(ERROR, "Error in executing command: %s", cmd.c_str());
+    if (tsharkPath.empty() || currentPcapFilePath.empty() || savePath.empty()) {
+        return false;
+    }
+    std::vector<std::string> args = { tsharkPath, "-r", currentPcapFilePath };
+    if (!filter.empty()) {
+        args.push_back("-Y");
+        args.push_back(filter);
+    }
+    args.push_back("-w");
+    args.push_back(savePath);
+    if (!ProcessUtil::ExecArgs(args)) {
+        LOG_F(ERROR, "Error in executing tshark saveFilterPacket");
         return false;
     }
     return true;
