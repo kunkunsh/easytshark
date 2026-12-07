@@ -1,10 +1,12 @@
 import {
   getEnvironmentStatus,
   isDesktopShell,
+  isSupportedCaptureFilename,
   openExternalUrl,
   openFileDialog,
   openSessionDetails,
-  saveFile
+  saveFile,
+  uploadCaptureFile
 } from '../shell';
 import emitter from '@/utils/emitter';
 import { apiGet, apiPost } from '@/services/api';
@@ -236,5 +238,56 @@ describe('platform/shell', () => {
     expect(fallbackErr.tsharkInstalled).toBe(false);
     expect(fallbackErr.canLiveCapture).toBe(false);
     expect(fallbackErr.mode).toBe('unavailable');
+  });
+
+  it('validates capture extensions and uploads multipart FormData with progress', async () => {
+    expect(isSupportedCaptureFilename('sample.pcap')).toBe(true);
+    expect(isSupportedCaptureFilename('trace.PCAPNG')).toBe(true);
+    expect(isSupportedCaptureFilename('dump.cap')).toBe(true);
+    expect(isSupportedCaptureFilename('malware.exe')).toBe(false);
+
+    const badFile = new File(['bad'], 'malware.exe', { type: 'application/octet-stream' });
+    await expect(uploadCaptureFile(badFile)).rejects.toThrow(/仅支持上传/);
+    expect(apiPost).not.toHaveBeenCalled();
+
+    const goodFile = new File([new Uint8Array([0xd4, 0xc3, 0xb2, 0xa1])], 'sample.pcap', {
+      type: 'application/octet-stream'
+    });
+    (apiPost as jest.Mock).mockImplementationOnce(async (_url, _body, config) => {
+      config?.onUploadProgress?.({ loaded: 50, total: 100 });
+      config?.onUploadProgress?.({ loaded: 100, total: 100 });
+      return { code: 0 };
+    });
+
+    const progressValues: number[] = [];
+    await uploadCaptureFile(goodFile, (p) => progressValues.push(p));
+
+    expect(progressValues).toEqual([50, 100]);
+    expect(apiPost).toHaveBeenCalledWith(
+      '/api/uploadAndAnalysis',
+      expect.any(FormData),
+      expect.objectContaining({ timeout: 120000, silentError: true })
+    );
+
+    (apiPost as jest.Mock).mockRejectedValueOnce({
+      response: { data: { code: 1001, msg: '无效的 PCAP/PCAPNG 文件头' } }
+    });
+    await expect(uploadCaptureFile(goodFile)).rejects.toThrow('无效的 PCAP/PCAPNG 文件头');
+  });
+
+  it('extracts JSON error from rejected HTTP error blob in saveFile browser mode', async () => {
+    const errorBlob = new Blob([JSON.stringify({ code: 1008, msg: '文件保存失败' })], {
+      type: 'application/json'
+    });
+    (apiPost as jest.Mock).mockRejectedValueOnce({
+      response: { status: 400, data: errorBlob }
+    });
+
+    const result = await saveFile({
+      suggestedName: 'out.pcapng',
+      savePacketPayload: { filter: 'tcp' }
+    });
+
+    expect(result).toEqual({ saved: false, error: '文件保存失败' });
   });
 });

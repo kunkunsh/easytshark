@@ -40,7 +40,8 @@ std::map<int, std::string> TSharkError::ERROR_MSG_MAP = {
         {ERROR_TSHARK_WRONG, "tshark执行错误"},
         {ERROR_STATUS_WRONG, "状态错误"},
         {ERROR_FILE_TOOLARGE, "文件太大了"},
-        {ERROR_FILE_NOTFOUND, "文件不存在"}
+        {ERROR_FILE_NOTFOUND, "文件不存在"},
+        {ERROR_FILE_SAVE_FAILED, "文件保存失败"}
 };
 
 

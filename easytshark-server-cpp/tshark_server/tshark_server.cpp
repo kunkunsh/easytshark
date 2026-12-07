@@ -181,6 +181,14 @@ int main(int argc, char* argv[]) {
             dataDir = arg.substr(11);
         } else if (arg.rfind("--resource_dir=", 0) == 0) {
             resourceDir = arg.substr(15);
+        } else if (arg.rfind("--max_upload_bytes=", 0) == 0) {
+            std::string maxStr = arg.substr(19);
+            long long parsedMax = 0;
+            if (!parseStrictInt(maxStr, 1, std::numeric_limits<long long>::max(), parsedMax)) {
+                std::cerr << "Invalid --max_upload_bytes value '" << maxStr << "': expected positive integer" << std::endl;
+                return 1;
+            }
+            MiscUtil::setMaxUploadBytes(static_cast<size_t>(parsedMax));
         } else if (arg == "--singleton") {
             singleton = true;
         }
@@ -257,6 +265,12 @@ int main(int argc, char* argv[]) {
     g_managerPtr = &manager;
 
     httplib::Server server;
+    const size_t maxUploadBytes = MiscUtil::getMaxUploadBytes();
+    const size_t multipartOverhead = 1024ULL * 1024ULL;
+    const size_t payloadLimit = (maxUploadBytes <= std::numeric_limits<size_t>::max() - multipartOverhead)
+        ? (maxUploadBytes + multipartOverhead)
+        : std::numeric_limits<size_t>::max();
+    server.set_payload_max_length(payloadLimit);
     std::vector<std::string> allowOriginList = {"http://localhost:3000", "http://127.0.0.1:3000", "tauri://localhost", "http://tauri.localhost"};
     server.Options(".*", [&allowOriginList](const httplib::Request& req, httplib::Response& res) {
         // 检查 Origin 是否在允许列表中

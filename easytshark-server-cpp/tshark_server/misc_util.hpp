@@ -15,6 +15,10 @@
 #include <set>
 #include <chrono>
 #include <codecvt>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <algorithm>
 #include <third_library/rapidxml/rapidxml.hpp>
 #include <third_library/rapidjson/document.h>
 #include <third_library/rapidjson/writer.h>
@@ -308,6 +312,151 @@ public:
 
         outFileContent.assign(buffer.data(), size);
         return true;
+    }
+
+    static bool readEntireFile(const std::string& filename, std::string& outContent) {
+        std::ifstream file(filename, std::ios::binary | std::ios::ate);
+        if (!file) {
+            return false;
+        }
+        std::streamsize size = file.tellg();
+        if (size < 0) {
+            return false;
+        }
+        file.seekg(0, std::ios::beg);
+        outContent.resize(static_cast<size_t>(size));
+        if (size > 0 && !file.read(&outContent[0], size)) {
+            outContent.clear();
+            return false;
+        }
+        return true;
+    }
+
+    static std::string canonicalizePath(const std::string& path) {
+        if (path.empty()) {
+            return "";
+        }
+#ifdef _WIN32
+        char* resolved = _fullpath(nullptr, path.c_str(), 0);
+        if (!resolved) {
+            return "";
+        }
+        std::string result(resolved);
+        std::free(resolved);
+        return result;
+#else
+        char* resolved = realpath(path.c_str(), nullptr);
+        if (!resolved) {
+            return "";
+        }
+        std::string result(resolved);
+        std::free(resolved);
+        return result;
+#endif
+    }
+
+    static bool isPathInsideDir(const std::string& filePath, const std::string& dirPath) {
+        std::string canonicalDir = canonicalizePath(dirPath);
+        std::string canonicalFile = canonicalizePath(filePath);
+        if (canonicalDir.empty() || canonicalFile.empty()) {
+            return false;
+        }
+        std::string dirPrefix = ensureTrailingSlash(canonicalDir);
+#ifdef _WIN32
+        std::string lowerFile = canonicalFile;
+        std::string lowerPrefix = dirPrefix;
+        std::transform(lowerFile.begin(), lowerFile.end(), lowerFile.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(lowerPrefix.begin(), lowerPrefix.end(), lowerPrefix.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return lowerFile.size() > lowerPrefix.size() && lowerFile.compare(0, lowerPrefix.size(), lowerPrefix) == 0;
+#else
+        return canonicalFile.size() > dirPrefix.size() && canonicalFile.compare(0, dirPrefix.size(), dirPrefix) == 0;
+#endif
+    }
+
+    static bool sanitizeUploadFilename(const std::string& rawFilename, std::string& outSanitizedName) {
+        if (rawFilename.empty() || rawFilename.find('\0') != std::string::npos) {
+            return false;
+        }
+        size_t slashPos = rawFilename.find_last_of("/\\");
+        std::string base = (slashPos == std::string::npos) ? rawFilename : rawFilename.substr(slashPos + 1);
+        if (base.empty() || base == "." || base == "..") {
+            return false;
+        }
+        std::string cleaned;
+        cleaned.reserve(base.size());
+        for (unsigned char ch : base) {
+            if (std::isalnum(ch) || ch == '.' || ch == '_' || ch == '-') {
+                cleaned.push_back(static_cast<char>(ch));
+            } else {
+                cleaned.push_back('_');
+            }
+        }
+        if (cleaned.empty() || cleaned == "." || cleaned == ".." || cleaned.find("..") != std::string::npos) {
+            return false;
+        }
+        size_t dotPos = cleaned.find_last_of('.');
+        if (dotPos == std::string::npos || dotPos == 0) {
+            return false;
+        }
+        std::string ext = cleaned.substr(dotPos);
+        std::string lowerExt = ext;
+        std::transform(lowerExt.begin(), lowerExt.end(), lowerExt.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lowerExt != ".pcap" && lowerExt != ".pcapng" && lowerExt != ".cap") {
+            return false;
+        }
+        if (cleaned.size() > 64) {
+            std::string stem = cleaned.substr(0, 64 - ext.size());
+            if (stem.empty()) {
+                stem = "capture";
+            }
+            cleaned = stem + ext;
+        }
+        outSanitizedName = cleaned;
+        return true;
+    }
+
+    static bool isValidCaptureMagic(const std::string& content) {
+        if (content.size() < 4) {
+            return false;
+        }
+        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(content.data());
+        uint32_t magic = (static_cast<uint32_t>(bytes[0]) << 24) |
+                         (static_cast<uint32_t>(bytes[1]) << 16) |
+                         (static_cast<uint32_t>(bytes[2]) << 8)  |
+                         static_cast<uint32_t>(bytes[3]);
+        return magic == 0xa1b2c3d4u ||
+               magic == 0xd4c3b2a1u ||
+               magic == 0xa1b23c4du ||
+               magic == 0x4d3cb2a1u ||
+               magic == 0x0a0d0d0au;
+    }
+
+    static size_t& customMaxUploadBytesStorage() {
+        static size_t maxBytes = 0;
+        return maxBytes;
+    }
+
+    static void setMaxUploadBytes(size_t bytes) {
+        if (bytes > 0) {
+            customMaxUploadBytesStorage() = bytes;
+        }
+    }
+
+    static size_t getMaxUploadBytes() {
+        if (customMaxUploadBytesStorage() > 0) {
+            return customMaxUploadBytesStorage();
+        }
+        const char* envVal = std::getenv("EASYTSHARK_MAX_UPLOAD_BYTES");
+        if (envVal != nullptr && envVal[0] != '\0') {
+            char* endPtr = nullptr;
+            unsigned long long parsed = std::strtoull(envVal, &endPtr, 10);
+            if (endPtr != envVal && *endPtr == '\0' && parsed > 0) {
+                return static_cast<size_t>(parsed);
+            }
+        }
+        return static_cast<size_t>(100ULL * 1024ULL * 1024ULL);
     }
 
     // 获取文件大小
