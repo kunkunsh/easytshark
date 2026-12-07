@@ -8,7 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { resolveCliBinary, startCliServer } from "../../packages/easytshark/bin/easytshark.mjs";
-import { packKunkun, validateKunkunManifest } from "../../scripts/pack-kunkun.mjs";
+import { listTarEntries, packKunkun, validateKunkunManifest } from "../../scripts/pack-kunkun.mjs";
 import { resolveTsharkServerBinary } from "../../kunkun-plugin/src/binary-resolver.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -112,6 +112,26 @@ describe("scripts/pack-kunkun.mjs (#278 self-contained bundler)", () => {
     assert.ok(result.sizeBytes > 0);
     assert.ok(result.sizeBytes <= 50 * 1024 * 1024, `Archive too large: ${result.sizeBytes}`);
     assert.deepEqual(result.includedTargets.sort(), allTargets.map((t) => t.target).sort());
+
+    const tarEntries = listTarEntries(outFile);
+    assert.ok(tarEntries.length > 0);
+    for (const entry of tarEntries) {
+      const normalized = entry.name.replace(/^\.\//, "");
+      assert.ok(
+        normalized === "package" || normalized.startsWith("package/"),
+        `Unexpected top-level tar entry: ${entry.name}`,
+      );
+      assert.equal(
+        /(^|\/)\._/.test(normalized),
+        false,
+        `Unexpected AppleDouble entry in .tgz: ${entry.name}`,
+      );
+      assert.equal(
+        /(^|\/)PaxHeader(\/|$)/.test(normalized) || entry.typeflag === "x" || entry.typeflag === "g",
+        false,
+        `Unexpected PaxHeader entry in .tgz: ${entry.name} (typeflag=${entry.typeflag})`,
+      );
+    }
 
     const extracted = join(work, "extracted");
     mkdirSync(extracted, { recursive: true });
@@ -243,11 +263,81 @@ describe("packages/easytshark/bin/easytshark.mjs CLI launcher", () => {
           platform: "darwin",
           arch: "arm64",
           env: {},
-          requireChecksum: true,
           resolvePackageJson: () => pkgJson,
         }),
       /SHA-256 mismatch/,
     );
+  });
+
+  it("fails closed by default when checksums.json is missing or lacks entry for non-env binary", async () => {
+    const work = makeTempDir();
+    const optPkgDir = join(work, "node_modules/@kunkunsh/easytshark-darwin-arm64");
+    mkdirSync(join(optPkgDir, "bin"), { recursive: true });
+    const pkgJson = join(optPkgDir, "package.json");
+    const binPath = join(optPkgDir, "bin/tshark_server");
+    writeFileSync(pkgJson, JSON.stringify({ name: "@kunkunsh/easytshark-darwin-arm64", version: "0.1.0" }));
+    writeFileSync(binPath, "#!/bin/sh\necho ok\n");
+
+    assert.throws(
+      () =>
+        resolveCliBinary({
+          pkgRoot: work,
+          platform: "darwin",
+          arch: "arm64",
+          env: {},
+          resolvePackageJson: () => pkgJson,
+        }),
+      /Required checksums file not found/,
+    );
+
+    await assert.rejects(
+      () =>
+        startCliServer({
+          pkgRoot: work,
+          webDir: join(work, "web"),
+          dataDir: join(work, "data"),
+          port: 0,
+          binaryOptions: {
+            env: {},
+            resolvePackageJson: () => pkgJson,
+          },
+        }),
+      /Required checksums file not found/,
+    );
+
+    // Explicit dev bypass allows running without checksums.json
+    const bypassed = resolveCliBinary({
+      pkgRoot: work,
+      platform: "darwin",
+      arch: "arm64",
+      env: { EASYTSHARK_ALLOW_UNVERIFIED_BIN: "1" },
+      resolvePackageJson: () => pkgJson,
+    });
+    assert.equal(bypassed.checksumVerified, false);
+
+    // Empty checksums.json (missing entry) also fails closed by default
+    writeFileSync(join(optPkgDir, "checksums.json"), JSON.stringify({}));
+    assert.throws(
+      () =>
+        resolveCliBinary({
+          pkgRoot: work,
+          platform: "darwin",
+          arch: "arm64",
+          env: {},
+          resolvePackageJson: () => pkgJson,
+        }),
+      /No checksum entry found/,
+    );
+
+    // Env override (source === "env") does not require checksums.json by default
+    const envResolved = resolveCliBinary({
+      pkgRoot: work,
+      platform: "darwin",
+      arch: "arm64",
+      env: { EASYTSHARK_SERVER_BIN: binPath },
+    });
+    assert.equal(envResolved.source, "env");
+    assert.equal(envResolved.checksumVerified, false);
   });
 
   it("starts local HTTP server, serves static web assets, and proxies /api/* to mock tshark_server", async () => {
@@ -260,7 +350,8 @@ describe("packages/easytshark/bin/easytshark.mjs CLI launcher", () => {
     const optPkgDir = join(work, "node_modules/@kunkunsh/easytshark-mock");
     mkdirSync(join(optPkgDir, "bin"), { recursive: true });
     const pkgJson = join(optPkgDir, "package.json");
-    const mockBin = join(optPkgDir, "bin", process.platform === "win32" ? "tshark_server.exe" : "tshark_server");
+    const mockBinName = process.platform === "win32" ? "tshark_server.exe" : "tshark_server";
+    const mockBin = join(optPkgDir, "bin", mockBinName);
     writeFileSync(pkgJson, JSON.stringify({ name: "@kunkunsh/easytshark-mock", version: "0.1.0" }));
 
     writeFileSync(
@@ -279,6 +370,8 @@ describe("packages/easytshark/bin/easytshark.mjs CLI launcher", () => {
       ].join("\n"),
     );
     chmodSync(mockBin, 0o755);
+    const mockSha = createHash("sha256").update(readFileSync(mockBin)).digest("hex");
+    writeFileSync(join(optPkgDir, "checksums.json"), JSON.stringify({ [`bin/${mockBinName}`]: mockSha }));
 
     const instance = await startCliServer({
       pkgRoot: work,

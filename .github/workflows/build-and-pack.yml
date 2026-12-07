@@ -176,6 +176,9 @@ jobs:
               fs.mkdirSync(destDir, { recursive: true });
               const dest = path.join(destDir, binName);
               fs.copyFileSync(src, dest);
+              if (!binName.endsWith(".exe")) {
+                fs.chmodSync(dest, 0o755);
+              }
               const sha = crypto.createHash("sha256").update(fs.readFileSync(dest)).digest("hex");
               fs.writeFileSync(
                 path.join(pkgDir, "checksums.json"),
@@ -183,7 +186,31 @@ jobs:
               );
               execFileSync("npm", ["pack", "--dry-run"], { cwd: pkgDir, stdio: "inherit" });
             }
-            execFileSync("npm", ["pack", "--dry-run"], { cwd: "packages/easytshark", stdio: "inherit" });
+
+            const metaPkgDir = path.join("packages", "easytshark");
+            const metaWebDir = path.join(metaPkgDir, "dist", "web");
+            const metaResourcesDir = path.join(metaPkgDir, "resources");
+            fs.mkdirSync(metaWebDir, { recursive: true });
+            fs.mkdirSync(metaResourcesDir, { recursive: true });
+            fs.cpSync("easytshark-frontend/build", metaWebDir, { recursive: true });
+            const fieldsDbCandidates = [
+              "easytshark-server-cpp/tshark_server/tshark_fields.db",
+              "easytshark-frontend/resources/tshark_mac/tshark_fields.db",
+            ];
+            const fieldsDbSrc = fieldsDbCandidates.find((p) => fs.existsSync(p));
+            if (fieldsDbSrc) {
+              fs.copyFileSync(fieldsDbSrc, path.join(metaResourcesDir, "tshark_fields.db"));
+            }
+            const ip2regionSrc = "easytshark-server-cpp/tshark_server/third_library/ip2region/ip2region.xdb";
+            if (fs.existsSync(ip2regionSrc)) {
+              fs.copyFileSync(ip2regionSrc, path.join(metaResourcesDir, "ip2region.xdb"));
+            }
+            try {
+              execFileSync("npm", ["pack", "--dry-run"], { cwd: metaPkgDir, stdio: "inherit" });
+            } finally {
+              fs.rmSync(path.join(metaPkgDir, "dist"), { recursive: true, force: true });
+              fs.rmSync(metaResourcesDir, { recursive: true, force: true });
+            }
           '
 
       - name: Bundle and validate Kunkun .tgz

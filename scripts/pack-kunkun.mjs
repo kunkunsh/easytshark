@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024; // 50 MiB (Kunkun #278 DISTRIBUTION_LIMITS.maxArchiveBytes)
 
@@ -24,6 +25,27 @@ const REPO_ROOT = resolve(here, "..");
 
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex").toLowerCase();
+}
+
+export function listTarEntries(tgzPath) {
+  const tarBuf = gunzipSync(readFileSync(tgzPath));
+  const entries = [];
+  let offset = 0;
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+    const name = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const typeflag = String.fromCharCode(header[156]);
+    const sizeOctal = header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim();
+    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    entries.push({ name, typeflag, size });
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  return entries;
 }
 
 export function validateKunkunManifest(pkg) {
@@ -177,9 +199,34 @@ export function packKunkun(options = {}) {
 
     writeFileSync(join(pkgStageDir, "checksums.json"), JSON.stringify(checksums, null, 2) + "\n");
 
-    // 6. Create gzipped .tgz with standard package/ prefix
+    // 6. Create gzipped .tgz with standard package/ prefix (no AppleDouble/PaxHeader metadata)
     mkdirSync(dirname(outFile), { recursive: true });
-    execFileSync("tar", ["-czf", outFile, "-C", stagingRoot, "package"], { stdio: "pipe" });
+    const tarArgs = ["--format", "ustar"];
+    if (process.platform === "darwin") {
+      tarArgs.push("--no-xattrs", "--no-mac-metadata");
+    }
+    tarArgs.push("-czf", outFile, "-C", stagingRoot, "package");
+    execFileSync("tar", tarArgs, {
+      stdio: "pipe",
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+    });
+
+    const entries = listTarEntries(outFile);
+    for (const entry of entries) {
+      const normalized = entry.name.replace(/^\.\//, "");
+      const isForbidden =
+        /(^|\/)\._/.test(normalized) ||
+        /(^|\/)PaxHeader(\/|$)/.test(normalized) ||
+        entry.typeflag === "x" ||
+        entry.typeflag === "g";
+      const isUnderPackage = normalized === "package" || normalized.startsWith("package/");
+      if (isForbidden || !isUnderPackage) {
+        rmSync(outFile, { force: true });
+        throw new Error(
+          `Archive ${outFile} contains invalid tar entry "${entry.name}" (typeflag=${entry.typeflag})`,
+        );
+      }
+    }
 
     const sizeBytes = statSync(outFile).size;
     if (sizeBytes > maxBytes) {

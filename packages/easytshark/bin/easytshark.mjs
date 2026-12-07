@@ -235,6 +235,8 @@ export function resolveCliBinary(options = {}) {
   const checksumsBaseDir = pkgDirFound ?? pkgRoot;
   const checksumsPath = options.checksumsPath ?? join(checksumsBaseDir, "checksums.json");
   const checksums = loadChecksums(checksumsPath);
+  const allowUnverified = env.EASYTSHARK_ALLOW_UNVERIFIED_BIN === "1";
+  const requireChecksum = options.requireChecksum ?? (source !== "env" && !allowUnverified);
   let checksumVerified = false;
 
   if (checksums) {
@@ -244,10 +246,10 @@ export function resolveCliBinary(options = {}) {
         throw new Error(`SHA-256 mismatch for ${binaryPath}: expected ${expected}, got ${sha256}`);
       }
       checksumVerified = true;
-    } else if (options.requireChecksum) {
+    } else if (requireChecksum) {
       throw new Error(`No checksum entry found for ${binaryPath} (${target}) in ${checksumsPath}`);
     }
-  } else if (options.requireChecksum) {
+  } else if (requireChecksum) {
     throw new Error(`Required checksums file not found: ${checksumsPath}`);
   }
 
@@ -588,8 +590,7 @@ export async function startCliServer(options = {}) {
       return;
     }
 
-    const rawPathname = (req.url ?? "/").split("?")[0] ?? "/";
-    const staticResult = resolveSafeStaticPath(webRoot, rawPathname);
+    const staticResult = resolveSafeStaticPath(webRoot, parsedUrl.pathname);
     if (!staticResult.ok) {
       sendJson(res, staticResult.status, {
         error: staticResult.status === 403 ? "Forbidden" : staticResult.status === 400 ? "Bad request" : "Not found",
