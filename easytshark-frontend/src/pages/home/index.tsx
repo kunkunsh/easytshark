@@ -6,7 +6,7 @@ import Header from '@/components/Header';
 import { apiGet, apiPost, waitForBackendReady } from '@/services/api';
 import { IconPlus } from '@arco-design/web-react/icon';
 import Capture from './components/Capture';
-import { electronAPI } from '@/utils/tauri';
+import { openFileDialog, SelectedFileResult } from '@/platform/shell';
 import { GlobalContext } from '@/context';
 import emitter from '@/utils/emitter';
 import logger from '@/utils/logger';
@@ -23,15 +23,25 @@ const Home = () => {
 
   const handleSelectFile = async (type = '', path = '') => {
     try {
-      const selectedFilePath = type ? await electronAPI.openFileDialog() : path
+      const selected: SelectedFileResult | null = type
+        ? await openFileDialog()
+        : path
+        ? { kind: 'path', path }
+        : null;
 
-      if (selectedFilePath) {
+      if (selected) {
         setLoading(true)
         logger.info('[Home] 📂 开始离线分析文件，发送清空缓存事件');
         emitter.emit('clearPacketDetailCache'); // 清空数据包详情缓存
         try {
           if (type) await apiGet('/api/stopMonitorAdaptersFlowTrend')
-          await apiPost('/api/analysisFile', { filePath: selectedFilePath })
+          if (selected.kind === 'path') {
+            await apiPost('/api/analysisFile', { filePath: selected.path })
+          } else {
+            const formData = new FormData();
+            formData.append('file', selected.file);
+            await apiPost('/api/uploadAndAnalysis', formData);
+          }
           history.push('/dataPacket/all')
           getHistoryFileList()
           setLoading(false)

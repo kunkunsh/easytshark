@@ -6,7 +6,7 @@ import { IconSunFill, IconMoonFill, IconSkin } from '@arco-design/web-react/icon
 import { MinimizeIcon, MaximizeIcon, UnmaximizeIcon, CloseIcon } from '@/utils/icons'
 import styles from '../style/layout.module.less';
 import IconButton from './NavBar/IconButton';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isDesktopShell, operationWindow } from '@/platform/shell';
 import logger from '@/utils/logger';
 import background1 from '@/assets/images/background1.jpg';
 import background2 from '@/assets/images/background2.jpg';
@@ -37,27 +37,33 @@ const Header = ({ type, transparent = false }) => {
     const { theme, setTheme, background, setBackground } = useContext(GlobalContext);
     const [showSkinModal, setShowSkinModal] = useState(false);
     const [tempBackground, setTempBackground] = useState(background);
+    const showDesktopWindowControls = isDesktopShell();
+
     const minimize = async () => {
+        if (!showDesktopWindowControls) return;
         logger.info('Header: minimize clicked');
-        try { await getCurrentWindow().minimize(); logger.info('Header: minimize executed'); } catch (e) { logger.error('Header: minimize failed', e); }
+        try { await operationWindow(type || 'mainWindow', 'minimize'); logger.info('Header: minimize executed'); } catch (e) { logger.error('Header: minimize failed', e); }
     }
     const maximize = async () => {
+        if (!showDesktopWindowControls) return;
         logger.info('Header: maximize clicked');
         try {
-            await getCurrentWindow().maximize();
+            await operationWindow(type || 'mainWindow', 'maximize');
             setMax(true)
             logger.info('Header: maximize executed');
         } catch (e) { logger.error('Header: maximize failed', e); }
     }
     const unmaximize = async () => {
+        if (!showDesktopWindowControls) return;
         logger.info('Header: unmaximize clicked');
         try {
-            await getCurrentWindow().unmaximize();
+            await operationWindow(type || 'mainWindow', 'unmaximize');
             setMax(false)
             logger.info('Header: unmaximize executed');
         } catch (e) { logger.error('Header: unmaximize failed', e); }
     }
     const close = async () => {
+        if (!showDesktopWindowControls) return;
         logger.info('Header: close clicked');
         try {
             if (type === 'mainWindow') {
@@ -80,13 +86,14 @@ const Header = ({ type, transparent = false }) => {
                     localStorage.setItem('arco-lang', langToKeep);
                 }
             }
-            await getCurrentWindow().close();
+            await operationWindow(type || 'mainWindow', 'close');
             logger.info('Header: close executed');
         } catch (e) { logger.error('Header: close failed', e); }
     }
 
     // 处理窗口拖拽
     const handleDragStart = async (e: React.MouseEvent) => {
+        if (!showDesktopWindowControls) return;
         // 如果点击的是按钮或其他交互元素,不触发拖拽
         const target = e.target as HTMLElement;
         const isOnControl = !!(target.closest('button') || target.closest('span[class*="Icon"]') || target.closest('.arco-btn'))
@@ -97,7 +104,7 @@ const Header = ({ type, transparent = false }) => {
 
         e.preventDefault();
         try {
-            await getCurrentWindow().startDragging();
+            await operationWindow(type || 'mainWindow', 'startDragging');
             logger.info('Header: startDragging executed');
         } catch (error) {
             logger.error('Header: startDragging failed', error);
@@ -106,6 +113,7 @@ const Header = ({ type, transparent = false }) => {
 
     // 处理双击最大化/恢复
     const handleDoubleClick = async (e: React.MouseEvent) => {
+        if (!showDesktopWindowControls) return;
         // 如果点击的是按钮或其他交互元素,不触发最大化
         const target = e.target as HTMLElement;
         if (target.closest('button') || target.closest('span[class*="Icon"]') || target.closest('.arco-btn')) {
@@ -113,19 +121,8 @@ const Header = ({ type, transparent = false }) => {
         }
 
         try {
-            const window = getCurrentWindow();
-            const isMaximized = await window.isMaximized();
-            logger.debug('Header: doubleClick, isMaximized', isMaximized);
-
-            if (isMaximized) {
-                await window.unmaximize();
-                setMax(false);
-                logger.info('Header: doubleClick -> unmaximize executed');
-            } else {
-                await window.maximize();
-                setMax(true);
-                logger.info('Header: doubleClick -> maximize executed');
-            }
+            await operationWindow(type || 'mainWindow', max ? 'unmaximize' : 'maximize');
+            setMax(!max);
         } catch (error) {
             logger.error('Header: toggle maximize failed', error);
         }
@@ -189,10 +186,14 @@ const Header = ({ type, transparent = false }) => {
                         />
                     </Tooltip>
                 </div>
-                <span onClick={minimize} className='ml-7' style={{ color: transparent ? '#000' : 'var(--color-text-2)' }}><MinimizeIcon /></span>
-                {max ? <span onClick={unmaximize} className='ml-8' style={{ color: transparent ? '#000' : 'var(--color-text-2)' }}><UnmaximizeIcon /></span> :
-                    <span onClick={maximize} className='ml-8' style={{ color: transparent ? '#111' : 'var(--color-text-3)' }}><MaximizeIcon /></span>}
-                <span onClick={close} className='ml-7' style={{ color: transparent ? '#000' : 'var(--color-text-2)', marginTop: 3 }}><CloseIcon /></span>
+                {showDesktopWindowControls && (
+                    <>
+                        <span onClick={minimize} className='ml-7' style={{ color: transparent ? '#000' : 'var(--color-text-2)' }}><MinimizeIcon /></span>
+                        {max ? <span onClick={unmaximize} className='ml-8' style={{ color: transparent ? '#000' : 'var(--color-text-2)' }}><UnmaximizeIcon /></span> :
+                            <span onClick={maximize} className='ml-8' style={{ color: transparent ? '#111' : 'var(--color-text-3)' }}><MaximizeIcon /></span>}
+                        <span onClick={close} className='ml-7' style={{ color: transparent ? '#000' : 'var(--color-text-2)', marginTop: 3 }}><CloseIcon /></span>
+                    </>
+                )}
             </div>
         </div>
 

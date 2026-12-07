@@ -34,5 +34,12 @@ module.exports = {
       })
     ),
     addWebpackPlugin(new ProgressBarPlugin())
-  )
+  ),
+  jest: (config) => {
+    config.moduleNameMapper = {
+      ...config.moduleNameMapper,
+      '^@/(.*)$': '<rootDir>/src/$1'
+    };
+    return config;
+  }
 };

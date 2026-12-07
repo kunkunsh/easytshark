@@ -1,58 +1,46 @@
 import React, { useState, useEffect } from 'react';
-import { Card, Button, Typography, Space, Alert, Message } from '@arco-design/web-react';
-import { IconCheckCircleFill, IconCloseCircleFill, IconInfoCircle, IconCopy } from '@arco-design/web-react/icon';
-import { invoke } from '@tauri-apps/api/core';
-import { open as shellOpen } from '@tauri-apps/plugin-shell';
+import { Card, Button, Typography, Space, Message } from '@arco-design/web-react';
+import { IconCloseCircleFill, IconCopy } from '@arco-design/web-react/icon';
 import styles from './style.module.less';
 import logger from '@/utils/logger';
 import Header from '@/components/Header';
-import { platform } from '@tauri-apps/plugin-os';
+import {
+  EnvironmentStatus,
+  getEnvironmentStatus,
+  getPlatformName,
+  openExternalUrl
+} from '@/platform/shell';
 
-const { Title, Text, Paragraph } = Typography;
-
-interface WiresharkInfo {
-  installed: boolean;
-  version?: string;
-  tshark_path?: string;
-  error?: string;
-}
+const { Text } = Typography;
 
 const WIRESHARK_DOWNLOAD_URL = 'https://www.wireshark.org/download.html';
 const LINUX_INSTALL_COMMAND = 'sudo apt install tshark';
 
 const WiresharkSetup: React.FC = () => {
   const [checking, setChecking] = useState(false);
-  const [wiresharkInfo, setWiresharkInfo] = useState<WiresharkInfo | null>(null);
+  const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
   const [isLinux, setIsLinux] = useState<boolean | null>(null); // null 表示未检测
 
   const checkWireshark = async (autoEnter = false) => {
     setChecking(true);
     try {
-      logger.info('Checking Wireshark installation...');
-      const result = await invoke<WiresharkInfo>('check_wireshark');
-      logger.info('Wireshark check result:', result);
-      setWiresharkInfo(result);
+      logger.info('Checking Wireshark/tshark environment status...');
+      const result = await getEnvironmentStatus();
+      logger.info('Environment check result:', result);
+      setEnvStatus(result);
 
       // 如果是重新检测且检测成功，直接进入应用
-      if (autoEnter && result.installed && result.tshark_path) {
-        try {
-          logger.info('Auto-entering app after successful detection...');
-          await invoke('start_tshark_server_command');
-          logger.info('TShark server started successfully');
-          window.location.hash = '#/home';
-          window.location.reload();
-        } catch (error) {
-          logger.error('Failed to start TShark server:', error);
-          // Still allow user to enter app
-          window.location.hash = '#/home';
-          window.location.reload();
-        }
+      if (autoEnter && result.tsharkInstalled) {
+        window.location.hash = '#/home';
+        window.location.reload();
       }
     } catch (error) {
       logger.error('Failed to check Wireshark:', error);
-      setWiresharkInfo({
-        installed: false,
-        error: '检测失败: ' + String(error),
+      setEnvStatus({
+        tsharkInstalled: false,
+        canLiveCapture: false,
+        mode: 'unavailable',
+        captureCapabilityReason: '检测失败: ' + String(error)
       });
     } finally {
       setChecking(false);
@@ -62,8 +50,7 @@ const WiresharkSetup: React.FC = () => {
   const openDownloadLink = async (url: string) => {
     try {
       logger.info('Opening URL in browser:', url);
-      // Use Tauri's shell plugin to open URL in default browser
-      await shellOpen(url);
+      await openExternalUrl(url);
     } catch (error) {
       logger.error('Failed to open URL:', error);
     }
@@ -80,20 +67,7 @@ const WiresharkSetup: React.FC = () => {
   };
 
   useEffect(() => {
-    // Check platform
-    const checkPlatform = async () => {
-      try {
-        const platformName = await platform();
-        const isLinuxPlatform = platformName === 'linux';
-        setIsLinux(isLinuxPlatform);
-      } catch (error) {
-        logger.error('Failed to detect platform:', error);
-        setIsLinux(false);
-      }
-    };
-
-    // Auto check on mount
-    checkPlatform();
+    setIsLinux(getPlatformName() === 'linux');
     checkWireshark();
   }, []);
 

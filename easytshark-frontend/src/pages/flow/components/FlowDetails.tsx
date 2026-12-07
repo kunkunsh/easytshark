@@ -16,7 +16,17 @@ import { apiPost } from '@/services/api';
 import { GlobalContext } from '@/context';
 const TabPane = Tabs.TabPane;
 const { Ellipsis } = Typography
-const FlowDetails = () => {
+interface FlowDetailsProps {
+  sessionId?: string | number;
+  initialRecord?: any;
+  embedded?: boolean;
+}
+
+const FlowDetails: React.FC<FlowDetailsProps> = ({
+  sessionId: propSessionId,
+  initialRecord,
+  embedded = false
+}) => {
   const { background } = useContext(GlobalContext);
   const leftRef = useRef(null)
   const dataRef = useRef(null)
@@ -32,8 +42,13 @@ const FlowDetails = () => {
   const params = new URLSearchParams(location.search);
   const windowParams = new URLSearchParams(window.location.search)
 
-  const sessionId = params.get('sessionId') || windowParams.get('sessionId')
-  const [record, setRecord] = useState(JSON.parse(localStorage.getItem(`row${sessionId}`)))
+  const sessionId =
+    propSessionId !== undefined
+      ? String(propSessionId)
+      : params.get('sessionId') || windowParams.get('sessionId')
+  const [record, setRecord] = useState(
+    initialRecord ?? JSON.parse(localStorage.getItem(`row${sessionId}`) || 'null')
+  )
 
   const handleResize = (e) => {
     const tableDom: any = document.querySelector('.arco-table-body')
@@ -127,9 +142,11 @@ const FlowDetails = () => {
       if (widthObserver) {
         widthObserver.disconnect();
       }
-      localStorage.removeItem('row')
+      if (sessionId) {
+        localStorage.removeItem(`row${sessionId}`);
+      }
     };
-  }, [])
+  }, [sessionId])
   useEffect(() => {
     setData([...data, ...newData])
   }, [newData])
@@ -169,7 +186,9 @@ const FlowDetails = () => {
 
   return (
     <div className={styles['detailsWrap']} style={bgStyle}>
-      <Header type={params.get('windowIndex') == '0' || windowParams.get('windowIndex') == '0' ? "subWindow" : `subWindow${params.get('windowIndex') || windowParams.get('windowIndex')}`} />
+      {!embedded && (
+        <Header type={params.get('windowIndex') == '0' || windowParams.get('windowIndex') == '0' ? "subWindow" : `subWindow${params.get('windowIndex') || windowParams.get('windowIndex')}`} />
+      )}
       <div style={{ margin: 20 }} className={styles['details']}>
         <Tabs defaultActiveTab='1' type="card-gutter">
           <TabPane key='1' title='会话时序图'>
@@ -368,7 +387,7 @@ const FlowDetails = () => {
           </TabPane>
           <TabPane key='2' title='会话数据流'>
             <div style={{ margin: '0 20px 20px 20px' }}>
-              <DataStream sessionId={sessionId}/>
+              <DataStream sessionId={sessionId} initialRecord={record} />
             </div>
           </TabPane>
         </Tabs>

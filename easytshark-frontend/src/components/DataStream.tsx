@@ -3,18 +3,21 @@ import { Empty, Radio, Spin } from '@arco-design/web-react';
 import { hexCharCodeToAscStr, strSexteenSplit, strTwoSplit, isInteger, padNumber, formatFileSize } from '@/utils/tool'
 import { apiPost } from '@/services/api';
 const RadioGroup = Radio.Group;
-function DataStream({ sessionId }) {
+function DataStream({ sessionId, initialRecord }: { sessionId?: any; initialRecord?: any }) {
   const leftRef = useRef(null)
   const [data, setData] = useState([])
   const [countObj, setCountObj] = useState(null)
   const [loading, setLoading] = useState(false)
   const pageNum = 1
   const [type, setType] = useState('ascii')
-  const record = JSON.parse(localStorage.getItem(`row${sessionId}`))
+  const record =
+    initialRecord ??
+    (sessionId ? JSON.parse(localStorage.getItem(`row${sessionId}`) || 'null') : null)
   // 获取数据流
   const getSessionDataStream = async (value?: any) => {
     setLoading(true)
-    const values: any = await apiPost('/api/getSessionDataStream', { sessionId: record.belongSessionId ?? record.sessionId })
+    const targetSessionId = record?.belongSessionId ?? record?.sessionId ?? sessionId
+    const values: any = await apiPost('/api/getSessionDataStream', { sessionId: targetSessionId })
     setCountObj(values?.count)
     const datas = value === 'b' ? values?.data.filter(v => v.srcNode === values?.count?.node0) :
       value === 'c' ? values?.data.filter(v => v.srcNode === values?.count?.node1) : values?.data
@@ -77,9 +80,11 @@ function DataStream({ sessionId }) {
       // if (leftRef.current) {
       //   leftRef.current.removeEventListener('scroll', handleScroll);
       // }
-      localStorage.removeItem('row')
+      if (sessionId) {
+        localStorage.removeItem(`row${sessionId}`);
+      }
     };
-  }, [])
+  }, [sessionId])
   return <div>
     <RadioGroup defaultValue='a' style={{ marginBottom: 10 }} onChange={(value) => getSessionDataStream(value)}>
       <Radio value='a'>全部（{formatFileSize(countObj?.node0BytesCount + countObj?.node1BytesCount)}，{countObj?.totalPacketCount}个数据包）</Radio>
