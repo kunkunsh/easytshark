@@ -142,9 +142,11 @@ const FlowDetails: React.FC<FlowDetailsProps> = ({
       if (widthObserver) {
         widthObserver.disconnect();
       }
-      localStorage.removeItem('row')
+      if (sessionId) {
+        localStorage.removeItem(`row${sessionId}`);
+      }
     };
-  }, [])
+  }, [sessionId])
   useEffect(() => {
     setData([...data, ...newData])
   }, [newData])
@@ -385,7 +387,7 @@ const FlowDetails: React.FC<FlowDetailsProps> = ({
           </TabPane>
           <TabPane key='2' title='会话数据流'>
             <div style={{ margin: '0 20px 20px 20px' }}>
-              <DataStream sessionId={sessionId}/>
+              <DataStream sessionId={sessionId} initialRecord={record} />
             </div>
           </TabPane>
         </Tabs>

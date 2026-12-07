@@ -27,7 +27,15 @@ export interface SaveFileOptions {
   savePacketPayload?: Record<string, any>;
 }
 
+export interface SaveFileResult {
+  saved: boolean;
+  error?: string;
+}
+
 const PCAP_ACCEPT = '.pcap,.pcapng,.cap';
+const EXTERNAL_URL_PATTERN = /^https?:\/\//i;
+const BROWSER_SAVE_UNSUPPORTED_MSG =
+  '浏览器模式暂不支持无路径保存，请使用导出/下载端点或桌面保存桥接';
 
 /**
  * Returns true only when running inside a native desktop shell (Tauri or Electron)
@@ -78,6 +86,9 @@ export function getPlatformName(): 'linux' | 'macos' | 'windows' | 'unknown' {
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
+  if (!EXTERNAL_URL_PATTERN.test(url)) {
+    throw new Error(`Unsupported external URL scheme: ${url}`);
+  }
   if (typeof window === 'undefined') {
     return;
   }
@@ -203,11 +214,65 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+async function readBlobText(blob: Blob): Promise<string | null> {
+  if (typeof blob.text === 'function') {
+    try {
+      return await blob.text();
+    } catch {
+      return null;
+    }
+  }
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsText(blob);
+    });
+  }
+  return null;
+}
+
+function decodeBinaryText(buffer: ArrayBuffer | ArrayBufferView): string | null {
+  if (typeof TextDecoder === 'undefined') {
+    return null;
+  }
+  try {
+    const view = ArrayBuffer.isView(buffer)
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
+    return new TextDecoder('utf-8').decode(view);
+  } catch {
+    return null;
+  }
+}
+
+function extractJsonSaveError(text: string | null): string | null {
+  if (!text) {
+    return null;
+  }
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      const msg = typeof parsed.msg === 'string' ? parsed.msg.trim() : '';
+      return msg || BROWSER_SAVE_UNSUPPORTED_MSG;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Saves packets or binary data via host bridge if available, or falls back to
- * a browser download. Returns true if a save/export action was completed.
+ * a browser download. Returns `{ saved: true }` if a save/export action was completed,
+ * or `{ saved: false, error }` when rejected/unsupported.
  */
-export async function saveFile(options: SaveFileOptions = {}): Promise<boolean> {
+export async function saveFile(options: SaveFileOptions = {}): Promise<SaveFileResult> {
   const suggestedName = options.suggestedName || 'capture.pcapng';
 
   if (typeof window !== 'undefined' && window.__EASYTSHARK_SHELL__?.saveFile) {
@@ -216,7 +281,7 @@ export async function saveFile(options: SaveFileOptions = {}): Promise<boolean> 
       filter: options.filter
     });
     if (!targetPath) {
-      return false;
+      return { saved: false };
     }
     if (options.savePacketPayload) {
       await apiPost('/api/savePacket', {
@@ -225,13 +290,13 @@ export async function saveFile(options: SaveFileOptions = {}): Promise<boolean> 
         filePath: targetPath
       });
     }
-    return true;
+    return { saved: true };
   }
 
   if (typeof window !== 'undefined' && window.electronAPI?.showSavePath) {
     const targetPath = await window.electronAPI.showSavePath();
     if (!targetPath) {
-      return false;
+      return { saved: false };
     }
     if (options.savePacketPayload) {
       await apiPost('/api/savePacket', {
@@ -240,7 +305,7 @@ export async function saveFile(options: SaveFileOptions = {}): Promise<boolean> 
         filePath: targetPath
       });
     }
-    return true;
+    return { saved: true };
   }
 
   if (options.data !== undefined && typeof document !== 'undefined') {
@@ -249,38 +314,57 @@ export async function saveFile(options: SaveFileOptions = {}): Promise<boolean> 
         ? options.data
         : new Blob([options.data], { type: 'application/octet-stream' });
     triggerBrowserDownload(blob, suggestedName);
-    return true;
+    return { saved: true };
   }
 
   if (options.savePacketPayload && typeof document !== 'undefined') {
-    const response = await apiPost<Blob | ArrayBuffer>('/api/savePacket', options.savePacketPayload, {
-      responseType: 'blob'
-    });
-    const blob =
-      response instanceof Blob
-        ? response
-        : new Blob([response], { type: 'application/octet-stream' });
-    triggerBrowserDownload(blob, suggestedName);
-    return true;
+    const response = await apiPost<Blob | ArrayBuffer | Record<string, any>>(
+      '/api/savePacket',
+      options.savePacketPayload,
+      { responseType: 'blob' }
+    );
+
+    if (response instanceof Blob) {
+      const contentType = (response.type || '').toLowerCase();
+      const isJsonType = contentType.includes('application/json') || contentType.includes('text/json');
+      const text = isJsonType || response.size <= 64 * 1024 ? await readBlobText(response) : null;
+      const jsonError = extractJsonSaveError(text);
+      if (jsonError || isJsonType) {
+        return { saved: false, error: jsonError || BROWSER_SAVE_UNSUPPORTED_MSG };
+      }
+      triggerBrowserDownload(response, suggestedName);
+      return { saved: true };
+    }
+
+    if (response instanceof ArrayBuffer || ArrayBuffer.isView(response)) {
+      const jsonError = extractJsonSaveError(decodeBinaryText(response));
+      if (jsonError) {
+        return { saved: false, error: jsonError };
+      }
+      const binaryPart = ArrayBuffer.isView(response)
+        ? new Uint8Array(response.buffer, response.byteOffset, response.byteLength)
+        : response;
+      triggerBrowserDownload(new Blob([binaryPart], { type: 'application/octet-stream' }), suggestedName);
+      return { saved: true };
+    }
+
+    if (response && typeof response === 'object') {
+      const msg = typeof (response as any).msg === 'string' ? (response as any).msg.trim() : '';
+      return { saved: false, error: msg || BROWSER_SAVE_UNSUPPORTED_MSG };
+    }
+
+    return { saved: false, error: BROWSER_SAVE_UNSUPPORTED_MSG };
   }
 
-  return false;
+  return { saved: false };
 }
 
 /**
  * Opens session details in-app via an event-driven drawer/modal,
- * persisting the record to localStorage so `/#/details` remains compatible.
+ * persisting the record to localStorage only when falling back to `window.open`.
  */
 export function openSessionDetails(target: SessionDetailsTarget): void {
   const sessionId = String(target.sessionId);
-  if (typeof window !== 'undefined' && target.record) {
-    try {
-      localStorage.setItem(`row${sessionId}`, JSON.stringify(target.record));
-    } catch {
-      // Ignore storage quota errors in restricted webviews.
-    }
-  }
-
   const listenerCount = (emitter as any)?.all?.get?.('openSessionDetails')?.length ?? 0;
   if (listenerCount > 0) {
     emitter.emit('openSessionDetails', {
@@ -291,9 +375,21 @@ export function openSessionDetails(target: SessionDetailsTarget): void {
     return;
   }
 
+  if (typeof window !== 'undefined' && target.record) {
+    try {
+      localStorage.setItem(`row${sessionId}`, JSON.stringify(target.record));
+    } catch {
+      // Ignore storage quota errors in restricted webviews.
+    }
+  }
+
   if (typeof window !== 'undefined') {
     const windowIndex = target.windowIndex ?? sessionId;
-    window.open(`/#/details?sessionId=${encodeURIComponent(sessionId)}&windowIndex=${encodeURIComponent(String(windowIndex))}`, '_blank', 'noopener');
+    window.open(
+      `/#/details?sessionId=${encodeURIComponent(sessionId)}&windowIndex=${encodeURIComponent(String(windowIndex))}`,
+      '_blank',
+      'noopener,noreferrer'
+    );
   }
 }
 

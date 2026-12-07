@@ -19,8 +19,8 @@ export const shellCompatAPI = {
     return null;
   },
   showSavePath: async (): Promise<string | null> => {
-    const saved = await saveFile();
-    return saved ? 'saved' : null;
+    const result = await saveFile();
+    return result.saved ? 'saved' : null;
   }
 };
 

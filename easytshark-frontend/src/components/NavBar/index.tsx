@@ -120,20 +120,22 @@ function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmi
   // 保存
   const saveData = async () => {
     try {
-      const saved = await saveFile({
+      const result = await saveFile({
         suggestedName: 'easytshark-capture.pcapng',
         savePacketPayload: { filter: '' }
       });
-      if (saved) {
+      if (result.saved) {
         Message.success('保存成功')
         setHadSaved(true)
+      } else if (result.error) {
+        Message.error(result.error)
       }
-    } catch (error) {
-      // console.error('文件选择或读取失败:', error);
+    } catch (error: any) {
+      Message.error(error?.message || '保存失败')
     }
   }
 
-  const liveCaptureDisabled = envStatus ? !envStatus.canLiveCapture : false;
+  const liveCaptureDisabled = envStatus ? !envStatus.canLiveCapture : true;
   const captureTooltip = liveCaptureDisabled
     ? envStatus?.captureCapabilityReason || '当前运行环境不支持无特权实时抓包，请使用离线 PCAP 文件分析'
     : '';
