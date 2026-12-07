@@ -1,0 +1,103 @@
+{
+  "name": "@kunkunsh/ext-easytshark",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "EasyTshark packet capture and network analysis workbench for Kunkun.",
+  "kunkun": {
+    "engine": "^1.0",
+    "identifier": "easytshark",
+    "name": "EasyTshark",
+    "description": "Inspect pcap, pcapng, and cap captures and network flows with tshark.",
+    "icon": {
+      "type": "lucide",
+      "value": "network"
+    },
+    "commands": [
+      {
+        "name": "workbench",
+        "title": "EasyTshark",
+        "description": "Open EasyTshark packet capture and flow workbench",
+        "mode": "app",
+        "icon": {
+          "type": "lucide",
+          "value": "network"
+        },
+        "sidecar": "easytshark",
+        "path": "/",
+        "keywords": [
+          "pcap",
+          "wireshark",
+          "tshark",
+          "network",
+          "packet",
+          "capture",
+          "easytshark"
+        ]
+      }
+    ],
+    "permissions": [
+      "dialog:save"
+    ],
+    "sidecars": [
+      {
+        "name": "easytshark",
+        "runtime": "node",
+        "executors": [
+          "node"
+        ],
+        "entry": "dist/sidecar.mjs",
+        "ready": {
+          "http": "/__ready",
+          "timeoutMs": 20000
+        },
+        "permissions": [
+          "network:listen",
+          "fs:read",
+          "fs:write",
+          "subprocess"
+        ],
+        "auth": "kunkun",
+        "mount": "root"
+      }
+    ],
+    "platforms": {
+      "common": [
+        "dist/**",
+        "resources/**"
+      ],
+      "targets": {
+        "darwin-arm64": [
+          "native/darwin-arm64/**"
+        ],
+        "darwin-x64": [
+          "native/darwin-x64/**"
+        ],
+        "linux-x64-gnu": [
+          "native/linux-x64-gnu/**"
+        ],
+        "linux-arm64-gnu": [
+          "native/linux-arm64-gnu/**"
+        ],
+        "win32-x64": [
+          "native/win32-x64/**"
+        ],
+        "win32-arm64": [
+          "native/win32-arm64/**"
+        ]
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}
