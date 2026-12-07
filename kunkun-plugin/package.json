@@ -44,6 +44,9 @@
       {
         "name": "easytshark",
         "runtime": "node",
+        "executors": [
+          "node"
+        ],
         "entry": "dist/sidecar.mjs",
         "ready": {
           "http": "/__ready",
@@ -56,8 +59,7 @@
           "subprocess"
         ],
         "auth": "kunkun",
-        "mount": "root",
-        "preserveHost": true
+        "mount": "root"
       }
     ],
     "platforms": {

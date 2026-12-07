@@ -19,6 +19,18 @@ import {
 export const SIDECAR_AUTH_HEADER = "x-kunkun-sidecar-auth";
 export const SIDECAR_SECRET_ENV = "KUNKUN_SIDECAR_SECRET";
 export const EASYTSHARK_PORT_RE = /^EASYTSHARK_PORT=(\d+)\s*$/;
+export const DEFAULT_MAX_BODY_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_PROXY_TIMEOUT_MS = 60_000;
+
+const HOP_BY_HOP_HEADERS = [
+  "connection",
+  "keep-alive",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailers",
+  "upgrade",
+] as const;
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -50,6 +62,8 @@ export interface SidecarOptions {
   parentPid?: number;
   binaryOptions?: ResolveBinaryOptions;
   upstreamTimeoutMs?: number;
+  maxBodyBytes?: number;
+  proxyTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
@@ -153,12 +167,61 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-function proxyToUpstream(req: IncomingMessage, res: ServerResponse, upstreamPort: number): void {
-  const headers: Record<string, string | string[] | undefined> = { ...req.headers };
+interface ProxyOptions {
+  maxBodyBytes: number;
+  proxyTimeoutMs: number;
+}
+
+function buildUpstreamHeaders(
+  incomingHeaders: IncomingMessage["headers"],
+  upstreamPort: number,
+): Record<string, string | string[] | undefined> {
+  const headers: Record<string, string | string[] | undefined> = { ...incomingHeaders };
+
+  const rawConnection = headers["connection"];
+  const connectionValues = Array.isArray(rawConnection) ? rawConnection : rawConnection ? [rawConnection] : [];
+  for (const value of connectionValues) {
+    for (const token of value.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) {
+        delete headers[name];
+      }
+    }
+  }
+
   delete headers[SIDECAR_AUTH_HEADER];
-  delete headers["connection"];
-  delete headers["keep-alive"];
+  delete headers["cookie"];
+  delete headers["authorization"];
+  for (const name of HOP_BY_HOP_HEADERS) {
+    delete headers[name];
+  }
+
   headers["host"] = `127.0.0.1:${upstreamPort}`;
+  return headers;
+}
+
+function proxyToUpstream(
+  req: IncomingMessage,
+  res: ServerResponse,
+  upstreamPort: number,
+  proxyOptions: ProxyOptions,
+): void {
+  const { maxBodyBytes, proxyTimeoutMs } = proxyOptions;
+
+  const rawContentLength = req.headers["content-length"];
+  if (rawContentLength !== undefined) {
+    const clValue = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+    const parsedLength = Number(clValue);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBodyBytes) {
+      req.resume();
+      sendJson(res, 413, { error: "Payload Too Large", maxBodyBytes });
+      return;
+    }
+  }
+
+  const headers = buildUpstreamHeaders(req.headers, upstreamPort);
+  let abortedOrRejected = false;
+  let receivedBytes = 0;
 
   const proxyReq = httpRequest(
     {
@@ -169,12 +232,33 @@ function proxyToUpstream(req: IncomingMessage, res: ServerResponse, upstreamPort
       headers,
     },
     (proxyRes) => {
+      if (abortedOrRejected) {
+        proxyRes.resume();
+        return;
+      }
       res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
       proxyRes.pipe(res);
     },
   );
 
+  const failWithStatus = (status: number, body: Record<string, unknown>, destroyErr?: Error): void => {
+    if (abortedOrRejected) return;
+    abortedOrRejected = true;
+    proxyReq.destroy(destroyErr);
+    if (!res.headersSent) {
+      sendJson(res, status, body);
+    } else if (!res.writableEnded) {
+      res.destroy(destroyErr);
+    }
+  };
+
+  proxyReq.setTimeout(proxyTimeoutMs, () => {
+    failWithStatus(504, { error: "Upstream tshark_server request timed out", timeoutMs: proxyTimeoutMs });
+  });
+
   proxyReq.on("error", (err) => {
+    if (abortedOrRejected) return;
+    abortedOrRejected = true;
     if (!res.headersSent) {
       sendJson(res, 502, { error: "Upstream tshark_server unavailable", detail: err.message });
     } else {
@@ -182,11 +266,41 @@ function proxyToUpstream(req: IncomingMessage, res: ServerResponse, upstreamPort
     }
   });
 
-  req.on("aborted", () => {
-    proxyReq.destroy();
+  res.on("close", () => {
+    if (!res.writableFinished && !abortedOrRejected) {
+      abortedOrRejected = true;
+      proxyReq.destroy();
+    }
   });
 
-  req.pipe(proxyReq);
+  req.on("data", (chunk: Buffer) => {
+    if (abortedOrRejected) return;
+    receivedBytes += chunk.length;
+    if (receivedBytes > maxBodyBytes) {
+      req.pause();
+      failWithStatus(413, { error: "Payload Too Large", maxBodyBytes });
+      return;
+    }
+    if (!proxyReq.write(chunk)) {
+      req.pause();
+    }
+  });
+
+  proxyReq.on("drain", () => {
+    if (!abortedOrRejected) {
+      req.resume();
+    }
+  });
+
+  req.on("end", () => {
+    if (!abortedOrRejected) {
+      proxyReq.end();
+    }
+  });
+
+  req.on("error", (err) => {
+    failWithStatus(400, { error: "Request stream error", detail: err.message }, err);
+  });
 }
 
 export async function startSidecar(options: SidecarOptions): Promise<SidecarInstance> {
@@ -195,11 +309,19 @@ export async function startSidecar(options: SidecarOptions): Promise<SidecarInst
   const webRoot = resolve(options.webRoot ?? join(pluginRoot, "dist", "web"));
   const resourceDir = options.resourceDir ?? resolveResourceDir(pluginRoot);
 
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const proxyTimeoutMs = options.proxyTimeoutMs ?? DEFAULT_PROXY_TIMEOUT_MS;
+
   mkdirSync(options.dataDir, { recursive: true });
+
+  const effectiveEnv = options.binaryOptions?.env ?? process.env;
+  const hasEnvOverride = Boolean(effectiveEnv["EASYTSHARK_SERVER_BIN"]?.trim());
+  const requireChecksum = options.binaryOptions?.requireChecksum ?? !hasEnvOverride;
 
   const resolvedBinary = resolveTsharkServerBinary({
     pluginRoot,
     ...options.binaryOptions,
+    requireChecksum,
   });
 
   const args = ["--port=0", `--data_dir=${options.dataDir}`];
@@ -311,7 +433,7 @@ export async function startSidecar(options: SidecarOptions): Promise<SidecarInst
         sendJson(res, 503, { error: "Upstream tshark_server is not ready", detail: childExitDetail });
         return;
       }
-      proxyToUpstream(req, res, upstreamPort);
+      proxyToUpstream(req, res, upstreamPort, { maxBodyBytes, proxyTimeoutMs });
       return;
     }
 

@@ -52,6 +52,24 @@ const server = createServer((req, res) => {
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/api/echoHeaders") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ code: 0, headers: req.headers }));
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/slow") {
+    const delayMs = Number(url.searchParams.get("delayMs") ?? "300");
+    const timer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, delayed: true }));
+      }
+    }, delayMs);
+    res.on("close", () => clearTimeout(timer));
+    return;
+  }
+
   res.writeHead(404, { "content-type": "application/json" });
   res.end(JSON.stringify({ code: 404, msg: "not found" }));
 });

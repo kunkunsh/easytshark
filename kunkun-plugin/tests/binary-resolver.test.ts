@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -173,5 +173,67 @@ describe("resolveTsharkServerBinary", () => {
         },
       }),
     ).toThrow(BinaryChecksumError);
+  });
+
+  it("rejects symlinks for bundled-native and optional-dependency binaries", () => {
+    const root = makeTempDir();
+    const targetFile = join(root, "real-binary");
+    writeFileSync(targetFile, "#!/bin/sh\necho real\n");
+
+    const bundledDir = join(root, "native", "darwin-arm64");
+    mkdirSync(bundledDir, { recursive: true });
+    symlinkSync(targetFile, join(bundledDir, "tshark_server"));
+
+    expect(() =>
+      resolveTsharkServerBinary({
+        pluginRoot: root,
+        platform: "darwin",
+        arch: "arm64",
+        env: {},
+        resolvePackageJson: () => {
+          throw new Error("not installed");
+        },
+      }),
+    ).toThrow(BinaryResolutionError);
+
+    const optPkgDir = join(root, "node_modules", "@kunkunsh", "easytshark-darwin-arm64");
+    mkdirSync(join(optPkgDir, "bin"), { recursive: true });
+    const optPkgJson = join(optPkgDir, "package.json");
+    writeFileSync(optPkgJson, JSON.stringify({ name: "@kunkunsh/easytshark-darwin-arm64", version: "0.1.0" }));
+    symlinkSync(targetFile, join(optPkgDir, "bin", "tshark_server"));
+
+    expect(() =>
+      resolveTsharkServerBinary({
+        pluginRoot: root,
+        platform: "darwin",
+        arch: "arm64",
+        env: {},
+        resolvePackageJson: (pkgName) => {
+          if (pkgName === "@kunkunsh/easytshark-darwin-arm64") return optPkgJson;
+          throw new Error("not found");
+        },
+      }),
+    ).toThrow(BinaryResolutionError);
+  });
+
+  it("rejects bundled-native when an intermediate directory symlink escapes pluginRoot", () => {
+    const root = makeTempDir();
+    const outsideDir = makeTempDir();
+    writeFileSync(join(outsideDir, "tshark_server"), "#!/bin/sh\necho outside\n");
+
+    mkdirSync(join(root, "native"), { recursive: true });
+    symlinkSync(outsideDir, join(root, "native", "darwin-arm64"));
+
+    expect(() =>
+      resolveTsharkServerBinary({
+        pluginRoot: root,
+        platform: "darwin",
+        arch: "arm64",
+        env: {},
+        resolvePackageJson: () => {
+          throw new Error("not installed");
+        },
+      }),
+    ).toThrow(BinaryResolutionError);
   });
 });

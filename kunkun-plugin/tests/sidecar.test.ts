@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { BinaryChecksumError, getPlatformTarget } from "../src/binary-resolver.js";
 import { SIDECAR_AUTH_HEADER, startSidecar, type SidecarInstance } from "../src/sidecar.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -211,13 +212,10 @@ describe("EasyTshark Kunkun sidecar", () => {
     const builtEntry = resolve(here, "..", "dist", "sidecar.mjs");
     const secret = "cli-secret-999";
 
-    // Pick an ephemeral port by binding 0, or let sidecar bind a random free port?
-    // Note: sidecar CLI reads PORT; use a high ephemeral test port.
-    const testPort = 43921;
     const child = spawn(process.execPath, [builtEntry], {
       env: {
         ...process.env,
-        PORT: String(testPort),
+        PORT: "0",
         KUNKUN_DATA_DIR: dataDir,
         KUNKUN_SIDECAR_SECRET: secret,
         KUNKUN_PARENT_PID: String(process.pid),
@@ -227,15 +225,16 @@ describe("EasyTshark Kunkun sidecar", () => {
     });
 
     try {
-      await new Promise<void>((resolveReady, rejectReady) => {
+      const testPort = await new Promise<number>((resolveReady, rejectReady) => {
         const timer = setTimeout(() => rejectReady(new Error("CLI sidecar did not become ready")), 10_000);
         let out = "";
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
           out += chunk;
-          if (out.includes("listening on 127.0.0.1:")) {
+          const match = /listening on 127\.0\.0\.1:(\d+)/.exec(out);
+          if (match?.[1]) {
             clearTimeout(timer);
-            resolveReady();
+            resolveReady(Number(match[1]));
           }
         });
         child.once("exit", (code) => {
@@ -262,5 +261,194 @@ describe("EasyTshark Kunkun sidecar", () => {
         child.kill("SIGKILL");
       }
     }
+  });
+
+  it("strips cookie, authorization, and hop-by-hop headers before proxying to upstream", async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, "data");
+    const webRoot = join(root, "dist", "web");
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, "index.html"), "<html>ok</html>");
+
+    const secret = "header-strip-secret";
+    const instance = await startSidecar({
+      port: 0,
+      secret,
+      dataDir,
+      pluginRoot: root,
+      webRoot,
+      binaryOptions: {
+        env: { EASYTSHARK_SERVER_BIN: mockBinary },
+      },
+      log: () => {},
+    });
+    runningSidecars.push(instance);
+
+    const res = await rawHttpGet(instance.port, "/api/echoHeaders", {
+      [SIDECAR_AUTH_HEADER]: secret,
+      cookie: "kunkun_session=super-secret-cookie",
+      authorization: "Bearer top-secret",
+      "proxy-authorization": "Basic abc",
+      "proxy-connection": "keep-alive",
+      te: "trailers",
+      trailers: "x-checksum",
+      upgrade: "websocket",
+      connection: "keep-alive, x-custom-hop",
+      "x-custom-hop": "should-be-stripped",
+      "x-safe-header": "keep-me",
+    });
+
+    expect(res.status).toBe(200);
+    const parsed = JSON.parse(res.body) as { code: number; headers: Record<string, string | undefined> };
+    expect(parsed.headers[SIDECAR_AUTH_HEADER]).toBeUndefined();
+    expect(parsed.headers["cookie"]).toBeUndefined();
+    expect(parsed.headers["authorization"]).toBeUndefined();
+    expect(parsed.headers["proxy-authorization"]).toBeUndefined();
+    expect(parsed.headers["proxy-connection"]).toBeUndefined();
+    expect(parsed.headers["te"]).toBeUndefined();
+    expect(parsed.headers["trailers"]).toBeUndefined();
+    expect(parsed.headers["upgrade"]).toBeUndefined();
+    expect(parsed.headers["x-custom-hop"]).toBeUndefined();
+    expect(parsed.headers["x-safe-header"]).toBe("keep-me");
+  });
+
+  it("enforces maxBodyBytes (413) on oversized content-length and streaming bodies", async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, "data");
+    const webRoot = join(root, "dist", "web");
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, "index.html"), "<html>ok</html>");
+
+    const secret = "body-limit-secret";
+    const instance = await startSidecar({
+      port: 0,
+      secret,
+      dataDir,
+      pluginRoot: root,
+      webRoot,
+      maxBodyBytes: 64,
+      binaryOptions: {
+        env: { EASYTSHARK_SERVER_BIN: mockBinary },
+      },
+      log: () => {},
+    });
+    runningSidecars.push(instance);
+
+    // 1. Content-Length exceeding maxBodyBytes -> 413
+    const oversized = await fetch(`http://127.0.0.1:${instance.port}/api/uploadAndAnalysis`, {
+      method: "POST",
+      headers: {
+        [SIDECAR_AUTH_HEADER]: secret,
+        "content-type": "application/octet-stream",
+      },
+      body: Buffer.alloc(128, 0x61),
+    });
+    expect(oversized.status).toBe(413);
+
+    // 2. Chunked streaming upload (no Content-Length) exceeding maxBodyBytes -> 413
+    const chunkedStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        {
+          hostname: "127.0.0.1",
+          port: instance.port,
+          path: "/api/uploadAndAnalysis",
+          method: "POST",
+          headers: {
+            [SIDECAR_AUTH_HEADER]: secret,
+            "transfer-encoding": "chunked",
+          },
+        },
+        (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", rejectStatus);
+      req.write(Buffer.alloc(40, 0x61));
+      req.write(Buffer.alloc(40, 0x62));
+      req.end();
+    });
+    expect(chunkedStatus).toBe(413);
+  });
+
+  it("returns 504 when upstream tshark_server request times out", async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, "data");
+    const webRoot = join(root, "dist", "web");
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, "index.html"), "<html>ok</html>");
+
+    const secret = "timeout-secret";
+    const instance = await startSidecar({
+      port: 0,
+      secret,
+      dataDir,
+      pluginRoot: root,
+      webRoot,
+      proxyTimeoutMs: 100,
+      binaryOptions: {
+        env: { EASYTSHARK_SERVER_BIN: mockBinary },
+      },
+      log: () => {},
+    });
+    runningSidecars.push(instance);
+
+    const res = await fetch(`http://127.0.0.1:${instance.port}/api/slow?delayMs=400`, {
+      headers: { [SIDECAR_AUTH_HEADER]: secret },
+    });
+    expect(res.status).toBe(504);
+  });
+
+  it("requires checksum verification by default for non-env-override binaries", async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, "data");
+    const webRoot = join(root, "dist", "web");
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, "index.html"), "<html>ok</html>");
+
+    const target = getPlatformTarget();
+    const binaryName = process.platform === "win32" ? "tshark_server.exe" : "tshark_server";
+    const bundledDir = join(root, "native", target);
+    mkdirSync(bundledDir, { recursive: true });
+    const bundledBin = join(bundledDir, binaryName);
+    copyFileSync(mockBinary, bundledBin);
+    chmodSync(bundledBin, 0o755);
+
+    // Without checksums.json, startSidecar fails closed with BinaryChecksumError
+    await expect(
+      startSidecar({
+        port: 0,
+        secret: "checksum-default-secret",
+        dataDir,
+        pluginRoot: root,
+        webRoot,
+        binaryOptions: {
+          env: {},
+          resolvePackageJson: () => {
+            throw new Error("not installed");
+          },
+        },
+        log: () => {},
+      }),
+    ).rejects.toThrow(BinaryChecksumError);
+
+    // Explicit opt-out (for mock JS fixtures without checksums) succeeds
+    const instance = await startSidecar({
+      port: 0,
+      secret: "checksum-optout-secret",
+      dataDir,
+      pluginRoot: root,
+      webRoot,
+      binaryOptions: {
+        env: {},
+        requireChecksum: false,
+        resolvePackageJson: () => {
+          throw new Error("not installed");
+        },
+      },
+      log: () => {},
+    });
+    runningSidecars.push(instance);
+    expect(instance.port).toBeGreaterThan(0);
   });
 });

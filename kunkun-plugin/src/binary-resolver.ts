@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export type PlatformTarget =
   | "darwin-arm64"
@@ -99,21 +99,63 @@ export function getOptionalPackageNames(
   return names;
 }
 
+function pathExistsLstat(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function assertRegularFile(filePath: string, label: string): void {
+  let lstat;
+  try {
+    lstat = lstatSync(filePath);
+  } catch {
+    throw new BinaryResolutionError(`${label} does not exist: ${filePath}`);
+  }
+  if (!lstat.isFile() && !lstat.isSymbolicLink()) {
+    throw new BinaryResolutionError(`${label} is not a file: ${filePath}`);
+  }
+  let targetStat;
+  try {
+    targetStat = statSync(filePath);
+  } catch {
+    throw new BinaryResolutionError(`${label} is a broken symlink: ${filePath}`);
+  }
+  if (!targetStat.isFile()) {
+    throw new BinaryResolutionError(`${label} is not a regular file: ${filePath}`);
+  }
+}
+
+function assertContainedRegularFile(filePath: string, containmentRoot: string, label: string): void {
   let stat;
   try {
     stat = lstatSync(filePath);
   } catch {
     throw new BinaryResolutionError(`${label} does not exist: ${filePath}`);
   }
-  if (!stat.isFile() && !stat.isSymbolicLink()) {
-    throw new BinaryResolutionError(`${label} is not a file: ${filePath}`);
-  }
   if (stat.isSymbolicLink()) {
-    // Ensure symlink target exists and is a regular file.
-    if (!existsSync(filePath)) {
-      throw new BinaryResolutionError(`${label} is a broken symlink: ${filePath}`);
-    }
+    throw new BinaryResolutionError(`${label} must not be a symlink: ${filePath}`);
+  }
+  if (!stat.isFile()) {
+    throw new BinaryResolutionError(`${label} is not a regular file: ${filePath}`);
+  }
+
+  let realRoot: string;
+  let realFile: string;
+  try {
+    realRoot = realpathSync(containmentRoot);
+    realFile = realpathSync(filePath);
+  } catch (err) {
+    throw new BinaryResolutionError(
+      `${label} failed realpath containment check: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!realFile.startsWith(realRoot + sep)) {
+    throw new BinaryResolutionError(`${label} escapes containment root (${realRoot}): ${realFile}`);
   }
 }
 
@@ -199,19 +241,21 @@ export function resolveTsharkServerBinary(options: ResolveBinaryOptions = {}): R
     const resolvePkg = options.resolvePackageJson ?? ((pkgName: string) => require.resolve(`${pkgName}/package.json`));
     for (const pkgName of getOptionalPackageNames(platform, arch, target)) {
       checked.push(`optionalDependency:${pkgName}`);
+      let pkgJsonPath: string;
       try {
-        const pkgJsonPath = resolvePkg(pkgName);
-        const pkgDir = dirname(pkgJsonPath);
-        const candidate = join(pkgDir, "bin", binaryName);
-        if (existsSync(candidate)) {
-          assertRegularFile(candidate, `optionalDependency ${pkgName} binary`);
-          binaryPath = candidate;
-          source = "optional-dependency";
-          pkgChecksumsPath = join(pkgDir, "checksums.json");
-          break;
-        }
+        pkgJsonPath = resolvePkg(pkgName);
       } catch {
         // Package not installed; continue to fallback.
+        continue;
+      }
+      const pkgDir = dirname(pkgJsonPath);
+      const candidate = join(pkgDir, "bin", binaryName);
+      if (pathExistsLstat(candidate)) {
+        assertContainedRegularFile(candidate, pkgDir, `optionalDependency ${pkgName} binary`);
+        binaryPath = candidate;
+        source = "optional-dependency";
+        pkgChecksumsPath = join(pkgDir, "checksums.json");
+        break;
       }
     }
   }
@@ -220,8 +264,8 @@ export function resolveTsharkServerBinary(options: ResolveBinaryOptions = {}): R
   if (!binaryPath) {
     const bundledCandidate = join(pluginRoot, "native", target, binaryName);
     checked.push(bundledCandidate);
-    if (existsSync(bundledCandidate)) {
-      assertRegularFile(bundledCandidate, "Bundled native binary");
+    if (pathExistsLstat(bundledCandidate)) {
+      assertContainedRegularFile(bundledCandidate, pluginRoot, "Bundled native binary");
       binaryPath = bundledCandidate;
       source = "bundled-native";
     }
