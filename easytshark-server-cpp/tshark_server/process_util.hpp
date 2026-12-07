@@ -7,8 +7,10 @@
 
 #include <stdio.h>
 #include <string>
+#include <vector>
 #include <thread>
 #include <mutex>
+#include <atomic>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -55,6 +57,54 @@ typedef pid_t PID_T;
 class ProcessUtil {
 
 public:
+    static constexpr size_t MAX_TRACKED_CHILDREN = 64;
+
+    static std::atomic<PID_T>* trackedChildPids() {
+        static std::atomic<PID_T> pids[MAX_TRACKED_CHILDREN]{};
+        return pids;
+    }
+
+    static void RegisterChildPid(PID_T pid) {
+        if (pid <= 0) return;
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T expected = 0;
+            if (pids[i].compare_exchange_strong(expected, pid)) {
+                return;
+            }
+        }
+    }
+
+    static void UnregisterChildPid(PID_T pid) {
+        if (pid <= 0) return;
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T expected = pid;
+            pids[i].compare_exchange_strong(expected, 0);
+        }
+    }
+
+    // 异步信号安全地终止由本进程派生并跟踪的子进程
+    static void KillTrackedChildren() {
+        std::atomic<PID_T>* pids = trackedChildPids();
+        for (size_t i = 0; i < MAX_TRACKED_CHILDREN; ++i) {
+            PID_T pid = pids[i].exchange(0);
+            if (pid > 0) {
+#ifdef _WIN32
+                HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (hProcess != nullptr) {
+                    TerminateProcess(hProcess, 1);
+                    CloseHandle(hProcess);
+                }
+#else
+                if (kill(pid, 0) == 0) {
+                    kill(pid, SIGTERM);
+                }
+#endif
+            }
+        }
+    }
+
     // Linux/Mac版本
 #if defined(__unix__) || defined(__APPLE__)
     static FILE* PopenEx(std::string command, PID_T* pidOut = nullptr) {
@@ -66,8 +116,14 @@ public:
             return nullptr;
         }
 
+        sigset_t chldSet, oldSet;
+        sigemptyset(&chldSet);
+        sigaddset(&chldSet, SIGCHLD);
+        pthread_sigmask(SIG_BLOCK, &chldSet, &oldSet);
+
         pid_t pid = fork();
         if (pid == -1) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
             perror("fork");
             close(pipefd[0]);
             close(pipefd[1]);
@@ -76,6 +132,7 @@ public:
 
         if (pid == 0) {
             // 子进程
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
             close(pipefd[0]);  // 关闭读端
             dup2(pipefd[1], STDOUT_FILENO); // 将 stdout 重定向到管道
             dup2(pipefd[1], STDERR_FILENO); // 将 stderr 重定向到管道
@@ -84,6 +141,10 @@ public:
             execl("/bin/sh", "sh", "-c", command.c_str(), NULL);  // 执行命令
             _exit(1);  // execl失败
         }
+
+        // 先注册再解除 SIGCHLD 阻塞，避免子进程秒退时被 SIGCHLD 先一步回收导致槽位泄漏
+        RegisterChildPid(pid);
+        pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
 
         // 父进程将读取管道，关闭写端
         close(pipefd[1]);
@@ -96,8 +157,69 @@ public:
         return pipeFp;
     }
 
-    static int Kill(PID_T pid) {
+    static FILE* PopenArgs(const std::vector<std::string>& args, PID_T* pidOut = nullptr) {
+        if (args.empty()) {
+            return nullptr;
+        }
 
+        int pipefd[2] = { 0 };
+        FILE* pipeFp = nullptr;
+
+        if (pipe(pipefd) == -1) {
+            perror("pipe");
+            return nullptr;
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        sigset_t chldSet, oldSet;
+        sigemptyset(&chldSet);
+        sigaddset(&chldSet, SIGCHLD);
+        pthread_sigmask(SIG_BLOCK, &chldSet, &oldSet);
+
+        pid_t pid = fork();
+        if (pid == -1) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+            perror("fork");
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return nullptr;
+        }
+
+        if (pid == 0) {
+            pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+
+            execvp(argv[0], argv.data());
+            _exit(1);
+        }
+
+        RegisterChildPid(pid);
+        pthread_sigmask(SIG_SETMASK, &oldSet, nullptr);
+
+        close(pipefd[1]);
+        pipeFp = fdopen(pipefd[0], "r");
+
+        if (pidOut) {
+            *pidOut = pid;
+        }
+
+        return pipeFp;
+    }
+
+    static int Kill(PID_T pid) {
+        if (pid <= 0) {
+            return -1;
+        }
+        UnregisterChildPid(pid);
         int ret = 0;
         while (true) {
             int x = kill(pid, 0);
@@ -112,15 +234,15 @@ public:
         //return kill(pid, SIGTERM);
     }
 
-    // 批量根据进程名杀死进程
-    static void KillAll(const char* name) {
-        std::string cmd = "killall -9 ";
-        cmd += name;
-        std::system(cmd.c_str());
-    }
-
     static PID_T WaitPid(PID_T pid, int* status, int options) {
-        return waitpid(pid, status, options);
+        if (pid <= 0) {
+            return -1;
+        }
+        PID_T ret = waitpid(pid, status, options);
+        if (ret > 0) {
+            UnregisterChildPid(ret);
+        }
+        return ret;
     }
 
     static void SetCurrentThreadName(std::string name) {
@@ -195,6 +317,7 @@ public:
         CloseHandle(hWritePipe);
 
         // 返回子进程 PID
+        RegisterChildPid(piProcInfo.dwProcessId);
         if (pidOut) {
             *pidOut = piProcInfo.dwProcessId;
         }
@@ -213,7 +336,10 @@ public:
     }
 
     static int Kill(PID_T pid) {
-
+        if (pid <= 0) {
+            return -1;
+        }
+        UnregisterChildPid(pid);
         // 打开指定进程
         HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
         if (hProcess == nullptr) {
@@ -276,6 +402,7 @@ public:
         }
 
         CloseHandle(hProcess);
+        UnregisterChildPid(pid);
         return pid;
     }
 

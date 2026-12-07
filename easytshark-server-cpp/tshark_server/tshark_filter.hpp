@@ -8,16 +8,26 @@
 #include "third_library/sqlite3/sqlite3.h"
 #include "third_library/loguru/loguru.hpp"
 #include "process_util.hpp"
+#include "misc_util.hpp"
 
 class TSharkFilter {
 
 public:
     TSharkFilter() {
-        // 打开 SQLite 数据库
-        std::string dbPath = ProcessUtil::getExecutableDir() + "tshark_fields.db";
-        if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
-            LOG_F(ERROR, "无法打开数据库(%s): %s", dbPath.c_str(), sqlite3_errmsg(db));
-            throw std::runtime_error("filter init failed");
+        // 解析 tshark_fields.db 路径：--resource_dir -> executable dir -> data dir
+        std::string dbPath = MiscUtil::resolveResourceFile("tshark_fields.db", ProcessUtil::getExecutableDir());
+        if (dbPath.empty()) {
+            LOG_F(WARNING, "未找到 tshark_fields.db (resource_dir/exe_dir/data_dir)，过滤字段提示不可用");
+            db = nullptr;
+            return;
+        }
+        // 以只读方式打开 SQLite 数据库
+        if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            LOG_F(WARNING, "无法打开数据库(%s): %s", dbPath.c_str(), db ? sqlite3_errmsg(db) : "unknown");
+            if (db) {
+                sqlite3_close(db);
+                db = nullptr;
+            }
         } else {
             LOG_F(INFO, "打开tshark字段数据库成功: %s", dbPath.c_str());
         }
@@ -27,10 +37,14 @@ public:
     ~TSharkFilter() {
         if (db) {
             sqlite3_close(db);
+            db = nullptr;
         }
     }
 
     void search(std::string keyword, std::vector<std::string> &results) {
+        if (!db) {
+            return;
+        }
         // 准备查询语句
         sqlite3_stmt* stmt;
         const char* searchSQL = "SELECT field FROM records WHERE field LIKE ? LIMIT 100;";
