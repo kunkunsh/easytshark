@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Tooltip, Typography } from '@arco-design/web-react';
+import { Alert, Button, Tooltip, Typography } from '@arco-design/web-react';
 import { IconPlayCircle } from '@arco-design/web-react/icon';
 import styles from '../style/index.module.less';
 import LineChart from './LineChart';
@@ -7,10 +7,30 @@ import { apiGet, apiPost, waitForBackendReady } from '@/services/api';
 import emitter from '@/utils/emitter';
 import logger from '@/utils/logger';
 import adapterIcon from '@/assets/adapter.png';
+import {
+  EnvironmentStatus,
+  getEnvironmentStatus,
+  getPlatformName
+} from '@/platform/shell';
+
+function getNonElevatedCaptureHint(): string {
+  const platform = getPlatformName();
+  if (platform === 'macos') {
+    return 'macOS 可通过安装 Wireshark 的 ChmodBPF 授权普通用户读取 /dev/bpf*，无需以 root 运行宿主程序。';
+  }
+  if (platform === 'linux') {
+    return 'Linux 可通过 sudo usermod -aG wireshark $USER 或为 dumpcap 赋予 cap_net_raw,cap_net_admin 权限。';
+  }
+  if (platform === 'windows') {
+    return 'Windows 可安装非仅管理员模式的 Npcap，或使用独立 Wireshark 抓包后导入 .pcap/.pcapng 文件。';
+  }
+  return '您仍可在下方直接导入并离线分析 .pcap / .pcapng / .cap 抓包文件。';
+}
 
 function Capture({ type = '', onsubmit = null }) {
   const [datas, setDatas] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
   let intervalId = null as any;
 
   // start monitoring adapters flow trend
@@ -42,9 +62,18 @@ function Capture({ type = '', onsubmit = null }) {
   };
 
   useEffect(() => {
-    // 等待后端就绪后再开始监控网卡流量
+    let active = true;
+    // 等待后端就绪并检测抓包权限后再决定是否监控网卡流量
     const initMonitoring = async () => {
+      const status = await getEnvironmentStatus();
+      if (!active) return;
+      setEnvStatus(status);
+      if (!status.canLiveCapture) {
+        logger.info('[Capture] Live capture disabled in current environment:', status);
+        return;
+      }
       const isReady = await waitForBackendReady();
+      if (!active) return;
       if (isReady) {
         startMonitorAdaptersFlowTrend();
         intervalId = setInterval(getAdaptersFlowTrendData, 1000);
@@ -55,6 +84,7 @@ function Capture({ type = '', onsubmit = null }) {
     initMonitoring();
 
     return () => {
+      active = false;
       if (intervalId !== null) {
         clearInterval(intervalId);
         stopMonitorAdaptersFlowTrend();
@@ -62,10 +92,25 @@ function Capture({ type = '', onsubmit = null }) {
     };
   }, []);
 
+  const captureDisabled = envStatus !== null && !envStatus.canLiveCapture;
+
   return (
     <div className={`${styles['glass-card']}`} style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <div className={styles['panel-header']} style={{ flexShrink: 0 }}>实时抓包分析</div>
       <div className={styles['glass-scroll']} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '8px', minHeight: 0 }}>
+        {captureDisabled ? (
+          <Alert
+            type="info"
+            showIcon
+            title="当前处于无特权 / 离线分析模式，已禁用实时抓包"
+            content={
+              <div>
+                <div>{envStatus?.captureCapabilityReason || '当前运行环境未授权实时网卡抓包。'}</div>
+                <div style={{ marginTop: 6 }}>{getNonElevatedCaptureHint()}</div>
+              </div>
+            }
+          />
+        ) : (
         <div
           style={{
             display: 'grid',
@@ -107,6 +152,7 @@ function Capture({ type = '', onsubmit = null }) {
           </div>
         ))}
         </div>
+        )}
       </div>
     </div>
   );

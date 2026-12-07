@@ -1,19 +1,18 @@
 import React from 'react';
 import { Button, Message } from '@arco-design/web-react';
-import { apiPost } from '@/services/api';
-import { electronAPI } from '@/utils/tauri';
+import { saveFile } from '@/platform/shell';
 
 function SaveData({ filter = null }) {
     // 保存过滤条件
     const saveData = async () => {
         try {
-            const selectedFilePath = await electronAPI.showSavePath()
-            if (selectedFilePath) {
-                try {
-                    await apiPost('/api/savePacket', { filePath: selectedFilePath, filter })
-                    Message.success('保存成功')
-                } catch {
-                }
+            const saved = await saveFile({
+                suggestedName: 'easytshark-filtered.pcapng',
+                filter: filter || '',
+                savePacketPayload: { filter }
+            });
+            if (saved) {
+                Message.success('保存成功')
             }
         } catch (error) {
             // console.error('文件选择或读取失败:', error);

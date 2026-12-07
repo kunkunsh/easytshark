@@ -1,6 +1,8 @@
 import React, { useState, useRef, useMemo, useEffect, useContext } from 'react';
 import { Switch, Route, Redirect, useHistory } from 'react-router-dom';
-import { Layout, Menu, Spin } from '@arco-design/web-react';
+import { Drawer, Layout, Menu, Spin } from '@arco-design/web-react';
+import FlowDetails from './pages/flow/components/FlowDetails';
+import { openFileDialog } from '@/platform/shell';
 import cs from 'classnames';
 import {
   IconCodeSandbox,
@@ -195,16 +197,42 @@ function PageLayout() {
     setSelectedKeys(newSelectedKeys);
     setOpenKeys(newOpenKeys);
   }
+  const [sessionDrawer, setSessionDrawer] = useState<{
+    visible: boolean;
+    sessionId?: string | number;
+    record?: any;
+  }>({ visible: false });
+
+  useEffect(() => {
+    const handleOpenSessionDetails = (payload: any) => {
+      if (!payload) return;
+      setSessionDrawer({
+        visible: true,
+        sessionId: payload.sessionId,
+        record: payload.record
+      });
+    };
+    emitter.on('openSessionDetails', handleOpenSessionDetails);
+    return () => {
+      emitter.off('openSessionDetails', handleOpenSessionDetails);
+    };
+  }, []);
+
   const handleSelectFile = async () => {
     try {
-      const { electronAPI } = await import('@/utils/tauri');
-      const selectedFilePath = await electronAPI.openFileDialog()
-      if (selectedFilePath) {
+      const selected = await openFileDialog();
+      if (selected) {
         setRefreshLoading(2)
         logger.info('[Layout] 📂 开始离线分析文件，发送清空缓存事件');
         emitter.emit('clearPacketDetailCache'); // 清空数据包详情缓存
         try {
-          await apiPost('/api/analysisFile', { filePath: selectedFilePath })
+          if (selected.kind === 'path') {
+            await apiPost('/api/analysisFile', { filePath: selected.path })
+          } else {
+            const formData = new FormData();
+            formData.append('file', selected.file);
+            await apiPost('/api/uploadAndAnalysis', formData);
+          }
           setRefreshLoading(1)
         } catch {
           setRefreshLoading(1)
@@ -363,6 +391,22 @@ function PageLayout() {
           </Layout>
         </LayoutContext.Provider>
       </Spin>
+      <Drawer
+        title="会话详情"
+        visible={sessionDrawer.visible}
+        width="88vw"
+        footer={null}
+        unmountOnExit
+        onCancel={() => setSessionDrawer({ visible: false })}
+      >
+        {sessionDrawer.sessionId !== undefined && (
+          <FlowDetails
+            sessionId={sessionDrawer.sessionId}
+            initialRecord={sessionDrawer.record}
+            embedded
+          />
+        )}
+      </Drawer>
     </div>
   );
 }

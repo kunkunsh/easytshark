@@ -1,13 +1,18 @@
 import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
-import { Space, Button, Divider, Popover, Grid, Typography, Message, Modal} from '@arco-design/web-react';
+import { Space, Button, Divider, Popover, Tooltip, Message, Modal } from '@arco-design/web-react';
 import { useHistory } from 'react-router-dom';
 import styles from './style/index.module.less';
-import { apiGet, apiPost } from '@/services/api';
+import { apiPost } from '@/services/api';
 import { LayoutContext } from '@/layoutContext';
 import Capture from '../../pages/home/components/Capture';
 import { IconPlayCircle, IconHome, IconRecord, IconRecordStop, IconFile, IconSave } from '@arco-design/web-react/icon';
-import { electronAPI } from '@/utils/tauri';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  EnvironmentStatus,
+  getEnvironmentStatus,
+  isDesktopShell,
+  operationWindow,
+  saveFile
+} from '@/platform/shell';
 
 function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmit?: () => void; handleSelectFile: () => void }) {
   const history = useHistory();
@@ -24,6 +29,12 @@ function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmi
 
   // 是否已经保存过了
   const [hadSaved, setHadSaved] = useState(true)
+  const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null)
+  const [isMaximized, setIsMaximized] = useState(false)
+
+  useEffect(() => {
+    getEnvironmentStatus().then(setEnvStatus).catch(() => undefined);
+  }, []);
 
   // 保存点击保存后应该执行什么动作
   // 用户以下场景：
@@ -32,43 +43,37 @@ function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmi
   // 3、当前分析数据还没有保存，点击了分析文件按钮
   const doWorkAfterSaveRef = useRef(null);
 
-  // 处理窗口拖拽
+  // 处理窗口拖拽（仅桌面壳层启用）
   const handleDragStart = async (e: React.MouseEvent) => {
-    // 如果点击的是按钮或其他交互元素,不触发拖拽
+    if (!isDesktopShell()) {
+      return;
+    }
     const target = e.target as HTMLElement;
     if (target.closest('button') || target.closest('.arco-btn') || target.closest('.arco-popover')) {
       return;
     }
 
     e.preventDefault();
-    console.log('Drag area clicked, starting window drag...');
     try {
-      const window = getCurrentWindow();
-      console.log('Got current window:', window);
-      await window.startDragging();
-      console.log('Window dragging started successfully');
+      await operationWindow('mainWindow', 'startDragging');
     } catch (error) {
       console.error('Failed to start dragging:', error);
     }
   };
 
-  // 处理双击最大化/恢复
+  // 处理双击最大化/恢复（仅桌面壳层启用）
   const handleDoubleClick = async (e: React.MouseEvent) => {
-    // 如果点击的是按钮或其他交互元素,不触发最大化
+    if (!isDesktopShell()) {
+      return;
+    }
     const target = e.target as HTMLElement;
     if (target.closest('button') || target.closest('.arco-btn') || target.closest('.arco-popover')) {
       return;
     }
 
     try {
-      const window = getCurrentWindow();
-      const isMaximized = await window.isMaximized();
-
-      if (isMaximized) {
-        await window.unmaximize();
-      } else {
-        await window.maximize();
-      }
+      await operationWindow('mainWindow', isMaximized ? 'unmaximize' : 'maximize');
+      setIsMaximized(!isMaximized);
     } catch (error) {
       console.error('Failed to toggle maximize:', error);
     }
@@ -115,19 +120,23 @@ function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmi
   // 保存
   const saveData = async () => {
     try {
-      const selectedFilePath = await electronAPI.showSavePath()
-      if (selectedFilePath) {
-        try {
-          await apiPost('/api/savePacket', { savePath: selectedFilePath, filter: '' })
-          Message.success('保存成功')
-          setHadSaved(true)
-        } catch {
-        }
+      const saved = await saveFile({
+        suggestedName: 'easytshark-capture.pcapng',
+        savePacketPayload: { filter: '' }
+      });
+      if (saved) {
+        Message.success('保存成功')
+        setHadSaved(true)
       }
     } catch (error) {
       // console.error('文件选择或读取失败:', error);
     }
   }
+
+  const liveCaptureDisabled = envStatus ? !envStatus.canLiveCapture : false;
+  const captureTooltip = liveCaptureDisabled
+    ? envStatus?.captureCapabilityReason || '当前运行环境不支持无特权实时抓包，请使用离线 PCAP 文件分析'
+    : '';
 
   return (
     <div className={styles.navbar} onMouseDown={handleDragStart} onDoubleClick={handleDoubleClick}>
@@ -143,17 +152,21 @@ function Navbar({ refresh, onsubmit, handleSelectFile }: { refresh: any; onsubmi
 
             <Popover
               trigger="click"
-              popupVisible={poperVisible}
+              popupVisible={liveCaptureDisabled ? false : poperVisible}
               className='!max-w-[650px]'
-              onVisibleChange={(value) => setPoperVisible(value)}
+              onVisibleChange={(value) => {
+                if (!liveCaptureDisabled) setPoperVisible(value);
+              }}
               content={<div className='w-[600px]'><Capture type="home" onsubmit={() => {onsubmit(); setPoperVisible(false)}} /></div>}
             >
               <div onClick={(e) => e.stopPropagation()}>
-                <Button type={[1, 2].includes(workStatus) ? 'secondary' : 'primary'} loading={loading} disabled={[1, 2].includes(workStatus)}
-                  onClick={() => onCaptureButtonClick(hadSaved)}
-                  icon={[1, 2].includes(workStatus) ? <IconRecord /> : <IconPlayCircle />}>
-                  开始抓包
-                </Button>
+                <Tooltip content={captureTooltip} disabled={!liveCaptureDisabled}>
+                  <Button type={[1, 2].includes(workStatus) ? 'secondary' : 'primary'} loading={loading} disabled={liveCaptureDisabled || [1, 2].includes(workStatus)}
+                    onClick={() => !liveCaptureDisabled && onCaptureButtonClick(hadSaved)}
+                    icon={[1, 2].includes(workStatus) ? <IconRecord /> : <IconPlayCircle />}>
+                    开始抓包
+                  </Button>
+                </Tooltip>
               </div>
 
             </Popover>

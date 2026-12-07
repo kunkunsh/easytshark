@@ -16,22 +16,14 @@ import FlowDetails from './pages/flow/components/FlowDetails'
 import WiresharkSetup from './pages/wireshark-setup'
 import './mock';
 import logger from './utils/logger';
-import { isTauri, tauriAPI } from './utils/tauri';
-import { invoke } from '@tauri-apps/api/core';
+import { getEnvironmentStatus, isDesktopShell } from './platform/shell';
 
 // 应用启动日志
 logger.info('=== EasyTshark Frontend Starting ===');
 logger.info('Environment:', process.env.NODE_ENV);
 logger.info('Platform:', navigator.platform);
 logger.info('User Agent:', navigator.userAgent);
-logger.info('Is Tauri:', '__TAURI__' in window);
-
-interface WiresharkInfo {
-  installed: boolean;
-  version?: string;
-  tshark_path?: string;
-  error?: string;
-}
+logger.info('Is Desktop Shell:', isDesktopShell());
 
 function Index() {
   const [needWiresharkSetup, setNeedWiresharkSetup] = useState(false);
@@ -56,35 +48,29 @@ function Index() {
     changeTheme(theme);
   }, [theme]);
 
-  // Check Wireshark on startup (Tauri only)
+  // Check environment / tshark status on startup via backend API
   useEffect(() => {
-    const checkWiresharkOnStartup = async () => {
-      if (isTauri()) {
-        try {
-          logger.info('Checking Wireshark installation on startup...');
-          const result = await invoke<WiresharkInfo>('check_wireshark');
-          logger.info('Wireshark check result:', result);
+    const checkEnvironmentOnStartup = async () => {
+      try {
+        logger.info('Checking environment status on startup...');
+        const status = await getEnvironmentStatus();
+        logger.info('Environment status:', status);
 
-          // If not installed or version too old, show setup page
-          if (!result.installed || !result.tshark_path) {
-            logger.warn('Wireshark not properly installed, redirecting to setup page');
-            setNeedWiresharkSetup(true);
-          } else {
-            logger.info('Wireshark properly installed, version:', result.version);
-            setNeedWiresharkSetup(false);
-          }
-        } catch (error) {
-          logger.error('Failed to check Wireshark on startup:', error);
+        if (status.mode !== 'unavailable' && !status.tsharkInstalled) {
+          logger.warn('tshark is not installed, redirecting to setup page');
           setNeedWiresharkSetup(true);
-        } finally {
-          setCheckingWireshark(false);
+        } else {
+          setNeedWiresharkSetup(false);
         }
-      } else {
+      } catch (error) {
+        logger.error('Failed to check environment on startup:', error);
+        setNeedWiresharkSetup(false);
+      } finally {
         setCheckingWireshark(false);
       }
     };
 
-    checkWiresharkOnStartup();
+    checkEnvironmentOnStartup();
   }, []);
 
   useEffect(() => {

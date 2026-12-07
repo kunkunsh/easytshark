@@ -30,7 +30,7 @@ import { DataPageConfig } from '@/types';
 import useAuth from '@/hooks/useAuth';
 import { LayoutContext } from '@/layoutContext';
 import { debounce } from 'lodash';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { openSessionDetails } from '@/platform/shell';
 
 // 定义自定义调整大小手柄的属性类型
 interface CustomResizeHandleProps {
@@ -331,48 +331,13 @@ const DataPage = forwardRef(
             render: (_, record) => (
               <div
                 className="operation-cell-wrapper"
-                onClick={async (e) => {
-                  const params = new URLSearchParams({ ...record }).toString();
+                onClick={(e) => {
                   e.stopPropagation();
-                  console.log('=== 点击查看会话详情按钮 ===');
-                  console.log('sessionId:', record.sessionId);
-                  console.log('record:', record);
-
-                  localStorage.setItem(`row${record.sessionId}`, JSON.stringify(record))
-                  console.log('已保存数据到 localStorage');
-
-                  try {
-                    // 使用 Tauri WebviewWindow API 创建新窗口
-                    console.log('开始创建新窗口...');
-                    const windowLabel = `details-${record.sessionId}`;
-                    const windowIndex = record.sessionId;
-                    const windowUrl = `/#/details?sessionId=${record.sessionId}&windowIndex=${windowIndex}`;
-                    console.log('窗口标签:', windowLabel);
-                    console.log('窗口 URL:', windowUrl);
-
-                    const webview = new WebviewWindow(windowLabel, {
-                      url: windowUrl,
-                      title: '会话详情',
-                      width: 1200,
-                      height: 800,
-                      center: true,
-                      decorations: false,
-                      shadow: true,
-                    });
-
-                    console.log('WebviewWindow 实例已创建:', webview);
-
-                    // 监听窗口创建事件
-                    webview.once('tauri://created', () => {
-                      console.log('✓ 新窗口创建成功!');
-                    });
-
-                    webview.once('tauri://error', (e) => {
-                      console.error('✗ 创建窗口失败:', e);
-                    });
-                  } catch (error) {
-                    console.error('创建窗口时发生错误:', error);
-                  }
+                  openSessionDetails({
+                    sessionId: record.sessionId,
+                    record,
+                    windowIndex: record.sessionId
+                  });
                 }}
               >
                 <div title='查看会话详情' className="flow-icon"><FlowIcon /></div>
